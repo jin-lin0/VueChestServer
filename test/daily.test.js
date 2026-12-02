@@ -163,6 +163,115 @@ test("401 续期后先保存新令牌，后续请求使用新 AT", async () => {
   );
 });
 
+test("网关返回 HTML 401 页面时走续期分支，而不是报网络错误", async () => {
+  // 真实上游：AT 失效时 APISIX/openresty 在业务接口之前拦截，
+  // 返回 text/html 的 401 页面，response.json() 会抛 SyntaxError。
+  const html401 = (status = 401) => ({
+    ok: false,
+    status,
+    json: async () => {
+      throw new SyntaxError('Unexpected token \'<\', "<html>" is not valid JSON');
+    },
+  });
+  const fresh = {
+    accessToken: token("test-user", "new"),
+    refreshToken: "rotated-refresh",
+  };
+  const calls = [];
+  const result = await workbuddy.run({
+    credentials,
+    signal: new AbortController().signal,
+    saveCredentials: async () => {},
+    fetchImpl: async (url) => {
+      calls.push(url);
+      if (calls.length === 1) return html401();
+      if (calls.length === 2) return reply(fresh);
+      return reply({ active: true, today_checked_in: true });
+    },
+  });
+  assert.equal(result.status, "already_done");
+  assert.equal(
+    calls[1],
+    "https://copilot.tencent.com/v2/plugin/auth/token/refresh",
+  );
+});
+
+test("HTML 401 且续期后仍失败时，报登录失效而不是网络错误", async () => {
+  const html401 = {
+    ok: false,
+    status: 401,
+    json: async () => {
+      throw new SyntaxError('Unexpected token \'<\', "<html>" is not valid JSON');
+    },
+  };
+  await assert.rejects(
+    () =>
+      workbuddy.run({
+        credentials,
+        signal: new AbortController().signal,
+        saveCredentials: async () => {},
+        fetchImpl: async (url) => {
+          if (url.includes("copilot.tencent.com"))
+            return reply({ accessToken: token(), refreshToken: "new" });
+          return html401;
+        },
+      }),
+    (error) =>
+      error.code === "WORKBUDDY_AUTH_EXPIRED" &&
+      !error.message.includes("超时"),
+  );
+});
+
+test("传输层失败才报网络错误，且区分超时与网络不可用", async () => {
+  const timeout = new Error("aborted");
+  timeout.name = "TimeoutError";
+  await assert.rejects(
+    () =>
+      workbuddy.run({
+        credentials,
+        signal: new AbortController().signal,
+        saveCredentials: async () => {},
+        fetchImpl: async () => {
+          throw timeout;
+        },
+      }),
+    (error) =>
+      error.code === "WORKBUDDY_NETWORK_ERROR" && /超时/.test(error.message),
+  );
+  await assert.rejects(
+    () =>
+      workbuddy.run({
+        credentials,
+        signal: new AbortController().signal,
+        saveCredentials: async () => {},
+        fetchImpl: async () => {
+          throw new TypeError("fetch failed");
+        },
+      }),
+    (error) =>
+      error.code === "WORKBUDDY_NETWORK_ERROR" && /网络不可用/.test(error.message),
+  );
+});
+
+test("非 401 的非 JSON 响应报格式异常，不误判成网络错误", async () => {
+  await assert.rejects(
+    () =>
+      workbuddy.run({
+        credentials,
+        signal: new AbortController().signal,
+        saveCredentials: async () => {},
+        fetchImpl: async () => ({
+          ok: false,
+          status: 502,
+          json: async () => {
+            throw new SyntaxError("Unexpected token '<'");
+          },
+        }),
+      }),
+    (error) => error.code === "WORKBUDDY_INVALID_RESPONSE",
+  );
+});
+
 test("轮换令牌持久化失败时停止，不继续发签到请求", async () => {
   let count = 0;
   await assert.rejects(

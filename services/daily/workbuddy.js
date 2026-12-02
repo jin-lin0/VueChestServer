@@ -68,7 +68,7 @@ async function run({
         "X-Domain": "www.workbuddy.cn",
         "X-Request-ID": randomUUID(),
       });
-    let response, payload;
+    let response;
     try {
       response = await fetchImpl(url, {
         method: "POST",
@@ -77,11 +77,27 @@ async function run({
         redirect: "error",
         signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
       });
+    } catch (error) {
+      // 只有真正的传输层失败才算网络错误：超时、连接被拒、DNS 失败。
+      throw new TaskError(
+        error?.name === "TimeoutError"
+          ? "WorkBuddy 请求超时，请稍后重试"
+          : "WorkBuddy 网络不可用，请稍后重试",
+        "WORKBUDDY_NETWORK_ERROR",
+      );
+    }
+    let payload;
+    try {
       payload = await response.json();
     } catch {
+      // 网关（APISIX/openresty）在令牌失效时拦在业务接口之前，
+      // 返回的是 HTML 401 页面而不是 JSON。这种 401 必须原样上交，
+      // 否则上层看不到状态码，自动续期分支永远进不去，
+      // 任务会每天拿着过期令牌重试，并被误报成「请求超时」。
+      if (response.status === 401) return { response, payload: { code: 401 } };
       throw new TaskError(
-        "WorkBuddy 请求超时或响应不可用，请稍后重试",
-        "WORKBUDDY_NETWORK_ERROR",
+        "WorkBuddy 响应格式异常",
+        "WORKBUDDY_INVALID_RESPONSE",
       );
     }
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
@@ -136,6 +152,13 @@ async function run({
       result = await request(STATUS);
     }
     const { response, payload } = result;
+    // 续期后仍是 401：令牌和刷新令牌都已失效，只能重新登录。
+    if (response.status === 401) {
+      throw new TaskError(
+        "WorkBuddy 登录已失效，请重新录入凭据",
+        "WORKBUDDY_AUTH_EXPIRED",
+      );
+    }
     if (!response.ok || !ok(payload.code)) {
       throw new TaskError(
         "WorkBuddy 签到状态查询失败，请确认账号权限和登录状态",
