@@ -25,6 +25,7 @@ const CATEGORY_FIELDS = ["name", "description"];
 
 const DEFAULT_PAGE_SIZE = 10;
 const MAX_PAGE_SIZE = 100;
+const newestFirst = [["createdAt", "DESC"], ["id", "DESC"]];
 
 /** 只取白名单里的字段（未传的保持 undefined，交给 Sequelize 用默认值/不更新）。 */
 function pickFields(body, allowed) {
@@ -131,7 +132,7 @@ router.get("/", async (req, res) => {
     include: [{ model: Category, attributes: ["id", "name"] }],
     limit,
     offset: (page - 1) * limit,
-    order: [["createdAt", "DESC"]],
+    order: newestFirst,
   });
 
   res.json({
@@ -150,6 +151,29 @@ router.get("/:id", async (req, res) => {
   });
   if (!question) {
     return res.status(404).json({ error: "题目不存在" });
+  }
+  if (req.query.includeNeighbors === "1") {
+    const { id, createdAt } = question;
+    const findNeighbor = (comparison, order) =>
+      Question.findOne({
+        attributes: ["id"],
+        where: {
+          [Op.or]: [
+            { createdAt: { [comparison]: createdAt } },
+            { createdAt, id: { [comparison]: id } },
+          ],
+        },
+        order,
+      });
+    const [previous, next] = await Promise.all([
+      findNeighbor(Op.gt, [["createdAt", "ASC"], ["id", "ASC"]]),
+      findNeighbor(Op.lt, newestFirst),
+    ]);
+    return res.json({
+      ...question.toJSON(),
+      previousQuestionId: previous?.id ?? null,
+      nextQuestionId: next?.id ?? null,
+    });
   }
   res.json(question);
 });

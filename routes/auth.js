@@ -14,6 +14,7 @@ const {
   RESEND_COOLDOWN_MS,
 } = require("../utils/verificationCode");
 const {
+  MAX_INSTALLED_APPS,
   normalizeInstalledAppIds,
   selectExistingAppIds,
 } = require("../utils/installedApps");
@@ -500,6 +501,15 @@ router.put("/me", authMiddleware, async (req, res) => {
 
 // ─── 应用安装同步 ─────────────────────────────
 
+async function findApprovedAppIds(ids) {
+  if (!ids.length) return [];
+  const rows = await MarketApp.findAll({
+    where: { id: { [Op.in]: ids }, status: "approved" },
+    attributes: ["id"],
+  });
+  return selectExistingAppIds(ids, rows);
+}
+
 // 获取已安装应用列表
 router.get("/installed-apps", authMiddleware, async (req, res) => {
   const user = await User.findByPk(req.user.id, {
@@ -530,13 +540,7 @@ router.put("/installed-apps", authMiddleware, async (req, res) => {
     return res.status(404).json({ error: "用户不存在" });
   }
 
-  const rows = requestedIds.length
-    ? await MarketApp.findAll({
-        where: { id: { [Op.in]: requestedIds }, status: "approved" },
-        attributes: ["id"],
-      })
-    : [];
-  const installedApps = selectExistingAppIds(requestedIds, rows);
+  const installedApps = await findApprovedAppIds(requestedIds);
   const ignoredIds = requestedIds.filter((id) => !installedApps.includes(id));
 
   await user.update({ installedApps });
@@ -546,6 +550,44 @@ router.put("/installed-apps", authMiddleware, async (req, res) => {
     data: installedApps,
     ignoredIds,
   });
+});
+
+// 更新指定应用，保留账号列表中的其他记录。
+router.patch("/installed-apps", authMiddleware, async (req, res) => {
+  let addIds, removeIds;
+  try {
+    const { add = [], remove = [] } = req.body || {};
+    addIds = normalizeInstalledAppIds(add);
+    removeIds = normalizeInstalledAppIds(remove);
+  } catch (error) {
+    return res.status(error.status || 400).json({ error: error.message });
+  }
+
+  const approvedIds = await findApprovedAppIds(addIds);
+  const installedApps = await User.sequelize.transaction(async (transaction) => {
+    const user = await User.findByPk(req.user.id, {
+      attributes: ["id", "installedApps"],
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+    if (!user) return null;
+
+    const currentIds = Array.isArray(user.installedApps) ? user.installedApps : [];
+    const nextIds = new Set([...currentIds, ...approvedIds]);
+    for (const id of removeIds) nextIds.delete(id);
+    if (nextIds.size > Math.max(MAX_INSTALLED_APPS, currentIds.length)) {
+      throw Object.assign(new Error(`installedApps 最多包含 ${MAX_INSTALLED_APPS} 个应用`), {
+        status: 400,
+      });
+    }
+
+    const next = [...nextIds];
+    await user.update({ installedApps: next }, { transaction });
+    return next;
+  });
+
+  if (!installedApps) return res.status(404).json({ error: "用户不存在" });
+  res.json({ success: true, data: installedApps });
 });
 
 // ─── 个人工作台云同步 ─────────────────────────
