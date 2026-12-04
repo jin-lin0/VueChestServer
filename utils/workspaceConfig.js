@@ -1,4 +1,5 @@
 const APP_KEY_RE = /^(builtin|market):\d+$/;
+const MAX_WORKSPACE_NAME_LENGTH = 30;
 
 function validationError(message, status = 400, code = "VALIDATION_ERROR") {
   const error = new Error(message);
@@ -33,7 +34,7 @@ function sanitizeWorkspaceConfig(raw) {
     const id = String(workspace.id || "").slice(0, 64);
     const name = String(workspace.name || "")
       .trim()
-      .slice(0, 20);
+      .slice(0, MAX_WORKSPACE_NAME_LENGTH);
     if (!id || !name) throw validationError("工作区 ID 和名称不能为空");
 
     const items = Array.isArray(workspace.items)
@@ -46,7 +47,6 @@ function sanitizeWorkspaceConfig(raw) {
     return {
       id,
       name,
-      icon: String(workspace.icon || "◫").slice(0, 8),
       items,
     };
   });

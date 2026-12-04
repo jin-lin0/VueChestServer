@@ -18,10 +18,6 @@ const WorkspaceTemplate = sequelize.define(
       type: DataTypes.STRING(40),
       allowNull: false,
     },
-    icon: {
-      type: DataTypes.STRING(16),
-      allowNull: false,
-    },
     description: {
       type: DataTypes.STRING(255),
       allowNull: true,

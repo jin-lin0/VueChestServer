@@ -28,7 +28,6 @@ test("workspace config keeps valid app keys and normalizes fields", () => {
         {
           id: "main",
           name: " 主工作区 ",
-          icon: "工具箱图标很长",
           items: [
             { appKey: "builtin:1", extra: true },
             { appKey: "market:42" },
@@ -44,7 +43,6 @@ test("workspace config keeps valid app keys and normalizes fields", () => {
         {
           id: "main",
           name: "主工作区",
-          icon: "工具箱图标很长",
           items: [{ appKey: "builtin:1" }, { appKey: "market:42" }],
         },
       ],
@@ -66,4 +64,11 @@ test("workspace config rejects invalid and oversized workspace collections", () 
       }),
     (error) => error.status === 413 && error.code === "PAYLOAD_TOO_LARGE",
   );
+});
+
+test("workspace config preserves emoji and spacing in the name", () => {
+  const name = "🧰  " + "工作".repeat(10);
+  const config = sanitizeWorkspaceConfig({ workspaces: [{ id: "main", name, items: [] }] });
+  assert.equal(config.workspaces[0].name, name);
+  assert.equal(Object.hasOwn(config.workspaces[0], "icon"), false);
 });

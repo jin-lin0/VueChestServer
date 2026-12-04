@@ -4,6 +4,33 @@ const NeteaseCloudMusicApi = require("NeteaseCloudMusicApi");
 const { createIpRateLimit } = require("../middleware/rateLimit");
 const { createTtlCache } = require("../utils/ttlCache");
 
+/**
+ * 仅服务端持有的网易云账号 Cookie。上游按该账号的权限决定能否播放全曲。
+ */
+const NETEASE_COOKIE = process.env.NETEASE_COOKIE || "";
+const QIJIE_METING_URL = "https://api.qijieya.cn/meting/";
+const QIJIE_TIMEOUT_MS = 3500;
+
+/** 把 Cookie 字符串转成包能吃的对象形式；__remember_me 等字段包会自动补。 */
+function neteaseCookieOption() {
+  if (!NETEASE_COOKIE) return null;
+  const cookie = { os: "pc", __remember_me: "true" };
+  for (const part of NETEASE_COOKIE.split(";")) {
+    const index = part.indexOf("=");
+    if (index <= 0) continue;
+    const key = part.slice(0, index).trim();
+    const value = part.slice(index + 1).trim();
+    if (key && value) cookie[key] = value;
+  }
+  return Object.keys(cookie).length > 2 ? cookie : null;
+}
+
+/** SDK 从歌曲参数的 cookie 字段读取登录态。 */
+function upstreamCookieParams() {
+  const cookie = neteaseCookieOption();
+  return cookie ? { cookie } : {};
+}
+
 // 本路由不要求登录（游客也能用音乐播放），但每个请求都会打到网易云。
 // 没有额度时它就是一台免费公共代理，故加一层按 IP 的请求额度；额度取值见 middleware/rateLimit.js。
 router.use(createIpRateLimit({ scope: "音乐接口" }));
@@ -52,7 +79,30 @@ function musicUpstreamError(error) {
   return wrapped;
 }
 
-/** 调上游，返回它原本的 body（与改造前 `res.json(result.body)` 完全一致）。 */
+/**
+ * 网易云返回的资源地址（音频直链、封面图）都是 http:// 开头。
+ * 生产环境前端跑在 https 下，浏览器会把 http 资源判为混合内容直接拦掉，
+ * 表现为「本地能播、线上播不出来」。这里统一升成 https：
+ * 实测 p4/m801.music.126.net 的 https 与 http 都可用，所以只换协议是安全的。
+ */
+function toHttps(url) {
+  if (typeof url !== "string" || !url.startsWith("http://")) return url;
+  return `https://${url.slice("http://".length)}`;
+}
+
+/** 递归把响应里所有 http:// 资源地址升成 https。 */
+function normalizeHttpsDeep(value) {
+  if (typeof value === "string") return toHttps(value);
+  if (Array.isArray(value)) return value.map(normalizeHttpsDeep);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) out[key] = normalizeHttpsDeep(item);
+    return out;
+  }
+  return value;
+}
+
+/** 调上游，返回它原本的 body。 */
 async function callUpstream(name, params) {
   const result = await NeteaseCloudMusicApi[name](params);
   return result.body;
@@ -78,7 +128,7 @@ async function forward(res, next, name, params) {
     next(musicUpstreamError(error));
     return;
   }
-  res.json(body);
+  res.json(normalizeHttpsDeep(body));
 }
 
 // 搜索歌曲
@@ -229,6 +279,133 @@ router.get("/simi/song", async (req, res, next) => {
 // 获取歌单分类
 router.get("/playlist/catlist", async (req, res, next) => {
   await forward(res, next, "playlist_catlist", {});
+});
+
+/**
+ * 以下三个路由供前端播放器直接使用，取代原先依赖的第三方 meting 公共实例
+ * （meting.mikus.ink 已回源失败，返回 521）。它们的契约由本仓库自己定义，
+ * 不再复刻 meting 的扁平结构。
+ */
+
+// 歌单曲目：只返回播放器用得到的字段，避免 playlist_detail 的完整响应（实测 347KB）。
+router.get("/playlist/tracks", async (req, res, next) => {
+  const { id } = req.query;
+  if (!id) {
+    return res.status(400).json({ error: "歌单ID不能为空" });
+  }
+  let body;
+  try {
+    body = await catalogCache.get(`playlist_detail|${JSON.stringify({ id })}`, TTL_CATALOG, () =>
+      callUpstream("playlist_detail", { id }),
+    );
+  } catch (error) {
+    console.error(
+      `[netease] playlist_detail 上游失败：status=${error?.status} code=${error?.body?.code} ${
+        error?.body?.msg || ""
+      }`,
+    );
+    next(musicUpstreamError(error));
+    return;
+  }
+  const tracks = body?.playlist?.tracks || [];
+  res.json(
+    tracks.map((track) => ({
+      id: track.id,
+      name: track.name,
+      ar: track.ar,
+      al: track.al
+        ? { id: track.al.id, name: track.al.name, picUrl: toHttps(track.al.picUrl) }
+        : null,
+      dt: track.dt,
+      fee: track.fee,
+      sq: !!track.sq,
+      mv: track.mv,
+    })),
+  );
+});
+
+// 歌词：返回纯文本 LRC，前端直接喂给歌词解析器。
+router.get("/lyric/text", async (req, res, next) => {
+  const { id } = req.query;
+  if (!id) {
+    return res.status(400).json({ error: "歌曲ID不能为空" });
+  }
+  let body;
+  try {
+    body = await catalogCache.get(`lyric|${JSON.stringify({ id })}`, TTL_TAXONOMY, () =>
+      callUpstream("lyric", { id }),
+    );
+  } catch (error) {
+    console.error(
+      `[netease] lyric 上游失败：status=${error?.status} code=${error?.body?.code} ${
+        error?.body?.msg || ""
+      }`,
+    );
+    next(musicUpstreamError(error));
+    return;
+  }
+  res.type("text/plain; charset=utf-8").send(body?.lrc?.lyric || "");
+});
+
+/**
+ * 祈杰的 Meting 接口用 302 返回音源，音质参数单位为 kbps。
+ * 只读取重定向地址，音频由播放器直接请求。
+ */
+async function qijieSongUrl(id, bitrate) {
+  if (!/^\d+$/.test(id)) return null;
+
+  const endpoint = new URL(QIJIE_METING_URL);
+  endpoint.search = new URLSearchParams({
+    server: "netease",
+    type: "url",
+    id,
+    br: Number.isFinite(bitrate) && bitrate > 0 ? Math.round(bitrate / 1000) : 320,
+  }).toString();
+
+  try {
+    const response = await fetch(endpoint, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(QIJIE_TIMEOUT_MS),
+    });
+    await response.body?.cancel();
+    if (response.status !== 302) return null;
+
+    const location = new URL(response.headers.get("location"));
+    if (location.username || location.password) return null;
+    if (location.protocol !== "http:" && location.protocol !== "https:") return null;
+    return toHttps(location.href);
+  } catch {
+    return null;
+  }
+}
+
+/** 音频直链有时效，每次播放通过 302 返回。网易云只给试听或空地址时尝试祈杰。 */
+router.get("/song/stream", async (req, res, next) => {
+  const { id, br = 320000 } = req.query;
+  if (!id) {
+    return res.status(400).json({ error: "歌曲ID不能为空" });
+  }
+  const bitrate = parseInt(br);
+  let body;
+  try {
+    body = await callUpstream("song_url", { id, br: bitrate, ...upstreamCookieParams() });
+  } catch (error) {
+    console.error(
+      `[netease] song_url 上游失败：status=${error?.status} code=${error?.body?.code} ${
+        error?.body?.msg || ""
+      }`,
+    );
+    next(musicUpstreamError(error));
+    return;
+  }
+  const track = body?.data?.[0];
+  const fallback = !track?.url || track.freeTrialInfo ? await qijieSongUrl(id, bitrate) : null;
+  const url = fallback || track?.url;
+  if (!url) {
+    // 上游确实会回 url: null（如付费歌曲无播放权限），此时给 404 而不是重定向到空地址。
+    return res.status(404).json({ error: "该歌曲暂无可用播放地址", code: "SONG_URL_UNAVAILABLE" });
+  }
+  res.redirect(302, toHttps(url));
 });
 
 module.exports = router;

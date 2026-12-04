@@ -29,7 +29,6 @@ function sanitizeTemplate(raw) {
   return {
     version: 1,
     name,
-    icon: String(raw.icon || "◫").slice(0, 8),
     description: String(raw.description || "").trim().slice(0, 255),
     appKeys,
   };
@@ -39,7 +38,6 @@ function publicData(row) {
   return {
     shareCode: row.shareCode,
     name: row.name,
-    icon: row.icon,
     description: row.description || "",
     template: row.data,
     isOfficial: row.isOfficial,
@@ -72,7 +70,6 @@ router.post("/", authMiddleware, async (req, res) => {
   const row = await WorkspaceTemplate.create({
     shareCode,
     name: template.name,
-    icon: template.icon,
     description: template.description,
     data: template,
     createdBy: req.user.id,

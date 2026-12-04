@@ -9,7 +9,7 @@ const {
 test("旧版工作区配置可透明升级为云端信封", () => {
   const workspace = {
     version: 1,
-    workspaces: [{ id: "one", name: "工作区", icon: "◫", items: [] }],
+    workspaces: [{ id: "one", name: "工作区", items: [] }],
     updatedAt: 10,
   };
 
