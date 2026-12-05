@@ -1,4 +1,6 @@
 const express = require("express");
+const { Readable } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
 const router = express.Router();
 const NeteaseCloudMusicApi = require("NeteaseCloudMusicApi");
 const { createIpRateLimit } = require("../middleware/rateLimit");
@@ -10,6 +12,7 @@ const { createTtlCache } = require("../utils/ttlCache");
 const NETEASE_COOKIE = process.env.NETEASE_COOKIE || "";
 const QIJIE_METING_URL = "https://api.qijieya.cn/meting/";
 const QIJIE_TIMEOUT_MS = 3500;
+const SONG_AUDIO_TIMEOUT_MS = 60000;
 
 /** 把 Cookie 字符串转成包能吃的对象形式；__remember_me 等字段包会自动补。 */
 function neteaseCookieOption() {
@@ -379,16 +382,26 @@ async function qijieSongUrl(id, bitrate) {
   }
 }
 
-/** 音频直链有时效，每次播放通过 302 返回。网易云只给试听或空地址时尝试祈杰。 */
-router.get("/song/stream", async (req, res, next) => {
+/** 音频直链有时效。网易云只给试听或空地址时尝试祈杰。 */
+async function resolveSongUrl(id, bitrate) {
+  const body = await callUpstream("song_url", { id, br: bitrate, ...upstreamCookieParams() });
+  const track = body?.data?.[0];
+  const fallback = !track?.url || track.freeTrialInfo ? await qijieSongUrl(id, bitrate) : null;
+  return toHttps(fallback || track?.url);
+}
+
+/** 播放器走 CDN 直链，音游由此服务读取字节供 Web Audio 解码。 */
+async function serveSong(req, res, next, sendAudio) {
   const { id, br = 320000 } = req.query;
   if (!id) {
     return res.status(400).json({ error: "歌曲ID不能为空" });
   }
-  const bitrate = parseInt(br);
-  let body;
+  if (sendAudio && (typeof id !== "string" || !/^\d+$/.test(id))) {
+    return res.status(400).json({ error: "歌曲ID无效" });
+  }
+  let url;
   try {
-    body = await callUpstream("song_url", { id, br: bitrate, ...upstreamCookieParams() });
+    url = await resolveSongUrl(id, parseInt(br));
   } catch (error) {
     console.error(
       `[netease] song_url 上游失败：status=${error?.status} code=${error?.body?.code} ${
@@ -398,14 +411,64 @@ router.get("/song/stream", async (req, res, next) => {
     next(musicUpstreamError(error));
     return;
   }
-  const track = body?.data?.[0];
-  const fallback = !track?.url || track.freeTrialInfo ? await qijieSongUrl(id, bitrate) : null;
-  const url = fallback || track?.url;
   if (!url) {
     // 上游确实会回 url: null（如付费歌曲无播放权限），此时给 404 而不是重定向到空地址。
     return res.status(404).json({ error: "该歌曲暂无可用播放地址", code: "SONG_URL_UNAVAILABLE" });
   }
-  res.redirect(302, toHttps(url));
-});
+  if (sendAudio) return streamSongAudio(url, res, next);
+  res.redirect(302, url);
+}
+
+async function streamSongAudio(url, res, next) {
+  if (res.destroyed) return;
+  const connection = new AbortController();
+  const cancel = () => connection.abort();
+  const timeout = AbortSignal.timeout(SONG_AUDIO_TIMEOUT_MS);
+  res.once("close", cancel);
+
+  try {
+    const target = new URL(url);
+    // 只转发网易云音频 CDN，不跟随上游重定向。
+    if (
+      target.protocol !== "https:" ||
+      target.port ||
+      target.username ||
+      target.password ||
+      !target.hostname.endsWith(".music.126.net")
+    ) {
+      throw new Error("Invalid song audio host");
+    }
+
+    const upstream = await fetch(target, {
+      redirect: "error",
+      signal: AbortSignal.any([connection.signal, timeout]),
+    });
+    const contentType = upstream.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+    if (
+      upstream.status !== 200 ||
+      !upstream.body ||
+      (!contentType?.startsWith("audio/") && contentType !== "application/octet-stream")
+    ) {
+      await upstream.body?.cancel();
+      throw new Error("Invalid song audio response");
+    }
+
+    res.set({ "Content-Type": contentType, "Cache-Control": "no-store, no-transform" });
+    res.flushHeaders();
+    await pipeline(Readable.fromWeb(upstream.body), res);
+  } catch (error) {
+    if (connection.signal.aborted || res.destroyed) return;
+    if (res.headersSent) {
+      res.destroy(error);
+      return;
+    }
+    next(musicUpstreamError(timeout.aborted ? { status: 504, cause: error } : error));
+  } finally {
+    res.off("close", cancel);
+  }
+}
+
+router.get("/song/stream", (req, res, next) => serveSong(req, res, next, false));
+router.get("/song/audio", (req, res, next) => serveSong(req, res, next, true));
 
 module.exports = router;

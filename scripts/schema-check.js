@@ -139,7 +139,9 @@ function addColumnSql(table, column, attribute) {
   const parts = [`ADD COLUMN \`${column}\` ${sqlType}`];
   if (attribute.allowNull === false) {
     parts.push("NOT NULL");
-    if (attribute.defaultValue === undefined) {
+    if (Number.isFinite(attribute.defaultValue)) {
+      parts.push(`DEFAULT ${attribute.defaultValue}`);
+    } else if (attribute.defaultValue === undefined) {
       // 表里已有数据时，NOT NULL 且无默认值会直接失败
       parts.push(`/* 注意：已有数据的表需要先给个 DEFAULT，否则 ALTER 会失败 */`);
     }

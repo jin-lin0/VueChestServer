@@ -59,7 +59,7 @@ async function withStubs(modules, reload, run, env = {}) {
 }
 
 /** 与 NeteaseCloudMusicApi 的 SDK 一致，只读取第一个参数。 */
-async function withNeteaseRouter(responder, run, env = {}, qijieResponse = () => new Response(null, { status: 503 })) {
+async function withNeteaseRouter(responder, run, env = {}, fetchResponse = () => new Response(null, { status: 503 })) {
   const calls = [];
   const upstream = new Proxy(
     {},
@@ -76,7 +76,7 @@ async function withNeteaseRouter(responder, run, env = {}, qijieResponse = () =>
     },
   );
 
-  const qijieFetch = test.mock.method(globalThis, "fetch", qijieResponse);
+  const qijieFetch = test.mock.method(globalThis, "fetch", fetchResponse);
   try {
     await withStubs(
       { NeteaseCloudMusicApi: upstream },
@@ -106,6 +106,41 @@ const json = async (promise) => (await promise).json();
  * 必须用 redirect: "manual"：跟随后 fetch 会真的去连 CDN 域名（测试里是假地址，会网络失败）。
  */
 const getRedirect = (base, path) => localFetch(base + path, { redirect: "manual" });
+
+test("song/audio 返回可供 Web Audio 解码的字节，不把浏览器重定向到 CDN", async () => {
+  const audio = Uint8Array.of(0x49, 0x44, 0x33);
+  await withNeteaseRouter(
+    () => ({ body: { data: [{ url: "http://m801.music.126.net/song.mp3" }] } }),
+    async ({ base, qijieFetch }) => {
+      const response = await getRedirect(base, "/api/netease/song/audio?id=123");
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("content-type"), "audio/mpeg");
+      assert.deepEqual(new Uint8Array(await response.arrayBuffer()), audio);
+      const [url, options] = qijieFetch.calls[0].arguments;
+      assert.equal(String(url), "https://m801.music.126.net/song.mp3");
+      assert.equal(options.redirect, "error");
+    },
+    {},
+    () => new Response(audio, { headers: { "Content-Type": "audio/mpeg" } }),
+  );
+});
+
+test("song/audio 只向网易云 CDN 请求音频", async () => {
+  const restoreConsole = silenceConsoleError();
+  try {
+    await withNeteaseRouter(
+      () => ({ body: { data: [{ url: "https://example.org/song.mp3" }] } }),
+      async ({ base, qijieFetch }) => {
+        const response = await get(base, "/api/netease/song/audio?id=123");
+        assert.equal(response.status, 502);
+        assert.equal((await response.json()).code, "UPSTREAM_ERROR");
+        assert.equal(qijieFetch.callCount(), 0);
+      },
+    );
+  } finally {
+    restoreConsole();
+  }
+});
 
 /** 一条带完整 ar/al 结构的曲目，用来验证精简逻辑。 */
 function makeTrack(id, overrides = {}) {

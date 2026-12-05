@@ -19,7 +19,7 @@ async function withQuestionRouter(run, options = {}) {
     require.cache[path] = { id: path, filename: path, loaded: true, exports };
   };
 
-  const calls = { create: [], update: [], findPk: [], list: [], random: [], destroy: [] };
+  const calls = { create: [], update: [], increment: [], findPk: [], list: [], sequence: [], random: [], destroy: [] };
   const categories = options.categories ?? [{ id: 1, name: "前端" }];
 
   put(paths.auth, {
@@ -83,12 +83,21 @@ async function withQuestionRouter(run, options = {}) {
     },
     count: async () => 0,
     findAndCountAll: async (query) => {
-      calls.list.push({ limit: query.limit, offset: query.offset });
+      calls.list.push(query);
       return { rows: [], count: options.total ?? 1 };
     },
     findAll: async (query) => {
+      if (query.attributes?.includes("id")) {
+        calls.sequence.push(query);
+        return questions.map(({ id }) => ({ id }));
+      }
       calls.random.push({ limit: query.limit });
       return [];
+    },
+    increment: async (field, query) => {
+      calls.increment.push({ field, query });
+      const found = questions.find((item) => String(item.id) === String(query.where.id));
+      if (found && found[field] < query.where.heat[Op.lt]) found[field] += 1;
     },
     // Question.destroy 在 Sequelize 里返回「真实删掉的行数」，
     // 批量删除接口正是靠它如实汇报部分成功，所以桩要能模拟少于请求数的情况。
@@ -134,18 +143,21 @@ function send(baseUrl, path, method, body) {
   });
 }
 
-test("创建题目时只写入白名单字段，id/createdAt 进不去", async () => {
+test("创建题目时只写入白名单字段，热度使用模型默认值", async () => {
   await withQuestionRouter(async (baseUrl, calls) => {
+    const codeSnippet = { language: "javascript", source: "  console.log('hello');\n" };
     const res = await send(baseUrl, "/api/questions", "POST", {
       id: 1,
       createdAt: "1999-01-01T00:00:00.000Z",
       title: "两数之和",
+      codeSnippet,
       answer: "哈希表",
       difficulty: "easy",
       categoryId: 1,
       options: ["A", "B"],
       tags: ["数组"],
       updatedAt: "2020-01-01",
+      heat: 123,
     });
     assert.equal(res.status, 201);
 
@@ -153,9 +165,11 @@ test("创建题目时只写入白名单字段，id/createdAt 进不去", async (
     assert.equal(values.id, undefined, "id 不应被写入");
     assert.equal(values.createdAt, undefined, "createdAt 不应被写入");
     assert.equal(values.updatedAt, undefined, "updatedAt 不应被写入");
+    assert.equal(values.heat, undefined, "热度不接受后台配置");
     // 白名单内的字段要原样保留（含选项与标签）
     assert.deepEqual(values, {
       title: "两数之和",
+      codeSnippet,
       answer: "哈希表",
       difficulty: "easy",
       categoryId: 1,
@@ -165,17 +179,134 @@ test("创建题目时只写入白名单字段，id/createdAt 进不去", async (
   });
 });
 
-test("更新题目时 id 不会跟着进 update（否则等于换行）", async () => {
+test("更新题目时保留原有 id 和热度", async () => {
   await withQuestionRouter(async (baseUrl, calls) => {
     const res = await send(baseUrl, "/api/questions/7", "PUT", {
       id: 42,
       title: "新标题",
       createdAt: "1999-01-01T00:00:00.000Z",
+      heat: 123,
     });
     assert.equal(res.status, 200);
 
     assert.equal(calls.update.length, 1);
     assert.deepEqual(calls.update[0].patch, { title: "新标题" });
+    assert.equal((await res.json()).heat, 7);
+  }, { questions: [{ id: 7, heat: 7 }] });
+});
+
+test("后台可按录入顺序保存多个来源，忽略空项和重复链接，也可清空", async () => {
+  await withQuestionRouter(async (baseUrl, calls) => {
+    const first = "https://www.nowcoder.com/discuss/123?type=2#reply";
+    const second = "https://www.nowcoder.com/discuss/456";
+    const third = "https://example.org/interview";
+    const create = await send(baseUrl, "/api/questions", "POST", {
+      title: "面试题",
+      answer: "参考答案",
+      categoryId: 1,
+      sourceUrls: [`  ${first}  `, second, " ", first, third],
+    });
+    assert.equal(create.status, 201);
+    assert.deepEqual(calls.create[0].values.sourceUrls, [first, second, third]);
+
+    const replace = await send(baseUrl, "/api/questions/7", "PUT", {
+      sourceUrls: [third, second],
+    });
+    assert.equal(replace.status, 200);
+    assert.deepEqual((await replace.json()).sourceUrls, [third, second]);
+
+    const update = await send(baseUrl, "/api/questions/7", "PUT", {
+      sourceUrls: [],
+    });
+    assert.equal(update.status, 200);
+    assert.deepEqual(calls.update[1].patch, { sourceUrls: null });
+  });
+});
+
+test("创建和编辑题目时拒绝无效的原始链接", async () => {
+  await withQuestionRouter(async (baseUrl, calls) => {
+    const invalid = [
+      { sourceUrls: "https://example.org/interview" },
+      { sourceUrls: [42] },
+      { sourceUrls: ["https://example.org/interview", "javascript:void(0)"] },
+      { sourceUrls: ["//www.nowcoder.com/discuss/123"] },
+      { sourceUrls: ["https://user@example.org"] },
+      { sourceUrls: ["https://example.org/" + "x".repeat(2048)] },
+    ];
+    for (const patch of invalid) {
+      const create = await send(baseUrl, "/api/questions", "POST", {
+        title: "题",
+        answer: "答",
+        categoryId: 1,
+        ...patch,
+      });
+      assert.equal(create.status, 400);
+      const update = await send(baseUrl, "/api/questions/7", "PUT", patch);
+      assert.equal(update.status, 400);
+    }
+    assert.equal(calls.create.length, 0);
+    assert.equal(calls.update.length, 0);
+  });
+});
+
+test("加热度要求登录，并发请求各自原子加一", async () => {
+  const questions = [{ id: 7, heat: 5 }];
+  await withQuestionRouter(async (baseUrl, calls) => {
+    const path = "/api/questions/7/heat";
+    const anonymous = await fetch(`${baseUrl}${path}`, { method: "POST" });
+    assert.equal(anonymous.status, 401);
+
+    const responses = await Promise.all([
+      send(baseUrl, path, "POST"),
+      send(baseUrl, path, "POST", { heat: 900 }),
+    ]);
+    for (const response of responses) assert.equal(response.status, 200);
+    const counts = await Promise.all(responses.map(async (response) => (await response.json()).heat));
+    assert.equal(Math.max(...counts), 7);
+    assert.equal(calls.increment.length, 2);
+    assert.equal(calls.increment[0].field, "heat");
+    assert.equal(calls.increment[0].query.where.heat[Op.lt], 2_147_483_647);
+
+    const missing = await send(baseUrl, "/api/questions/8/heat", "POST");
+    assert.equal(missing.status, 404);
+    const invalid = await send(baseUrl, "/api/questions/7abc/heat", "POST");
+    assert.equal(invalid.status, 404);
+    assert.equal(calls.increment.length, 3);
+  }, { questions });
+});
+
+test("题目代码可替换、清空，源码的缩进和空行会原样保存", async () => {
+  await withQuestionRouter(async (baseUrl, calls) => {
+    const path = "/api/questions/7";
+    const codeSnippet = { language: "python", source: "if True:\n\tprint('ok')\n\n" };
+    const update = await send(baseUrl, path, "PUT", { codeSnippet });
+    assert.equal(update.status, 200);
+    assert.deepEqual((await update.json()).codeSnippet, codeSnippet);
+    assert.deepEqual(calls.update[0].patch, { codeSnippet });
+
+    const clear = await send(baseUrl, path, "PUT", { codeSnippet: null });
+    assert.equal(clear.status, 200);
+    assert.equal((await clear.json()).codeSnippet, null);
+    assert.deepEqual(calls.update[1].patch, { codeSnippet: null });
+  });
+});
+
+test("创建及更新题目时拒绝无效的代码配置", async () => {
+  await withQuestionRouter(async (baseUrl, calls) => {
+    const invalid = ["text", { language: "js", source: "  \n" }, { source: "x" }];
+    for (const codeSnippet of invalid) {
+      const create = await send(baseUrl, "/api/questions", "POST", {
+        title: "输出是什么",
+        answer: "答案",
+        categoryId: 1,
+        codeSnippet,
+      });
+      assert.equal(create.status, 400);
+      const update = await send(baseUrl, "/api/questions/7", "PUT", { codeSnippet });
+      assert.equal(update.status, 400);
+    }
+    assert.equal(calls.create.length, 0);
+    assert.equal(calls.update.length, 0);
   });
 });
 
@@ -276,10 +407,43 @@ test("分页参数收口：负数 / 非数字 / 超大值都不会拼出非法 S
       const res = await fetch(`${baseUrl}/api/questions${query}`);
       assert.equal(res.status, 200, `${query} 应返回 200`);
       const body = await res.json();
-      assert.deepEqual(calls.list.at(-1), { limit, offset }, `${query} 的 limit/offset`);
+      assert.equal(calls.list.at(-1).limit, limit, `${query} 的 limit`);
+      assert.equal(calls.list.at(-1).offset, offset, `${query} 的 offset`);
       assert.equal(typeof body.totalPages, "number", `${query} 的 totalPages 应为数字`);
     });
   }
+});
+
+test("热度排序在数据库分页前生效，同热度保留原有顺序", async () => {
+  await withQuestionRouter(async (baseUrl, calls) => {
+    const defaultOrder = [["createdAt", "DESC"], ["id", "DESC"]];
+    const original = await fetch(`${baseUrl}/api/questions`);
+    assert.equal(original.status, 200);
+    assert.deepEqual(calls.list.at(-1).order, defaultOrder);
+
+    const hottest = await fetch(`${baseUrl}/api/questions?sort=heat&difficulty=hard&page=2&limit=5`);
+    assert.equal(hottest.status, 200);
+    const query = calls.list.at(-1);
+    assert.deepEqual(query.order, [["heat", "DESC"], ...defaultOrder]);
+    assert.deepEqual(query.where, { difficulty: "hard" });
+    assert.equal(query.offset, 5);
+    assert.equal(query.limit, 5);
+  });
+});
+
+test("练习顺序接口仅查询 ID，筛选与排序和题目列表一致", async () => {
+  await withQuestionRouter(async (baseUrl, calls) => {
+    const query = "?sort=heat&categoryId=1&difficulty=easy&keyword=vue";
+    assert.equal((await fetch(`${baseUrl}/api/questions${query}`)).status, 200);
+    const sequence = await fetch(`${baseUrl}/api/questions/sequence${query}`);
+    assert.equal(sequence.status, 200);
+    assert.deepEqual(await sequence.json(), { ids: [7] });
+    assert.deepEqual(calls.sequence[0], {
+      attributes: ["id"],
+      where: calls.list[0].where,
+      order: calls.list[0].order,
+    });
+  });
 });
 
 test("总分页数按收口后的 limit 计算，不会出现 Infinity/null", async () => {

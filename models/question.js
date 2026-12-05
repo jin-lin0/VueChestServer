@@ -14,6 +14,10 @@ const Question = sequelize.define(
       type: DataTypes.TEXT,
       allowNull: false,
     },
+    codeSnippet: {
+      type: DataTypes.JSON,
+      allowNull: true,
+    },
     options: {
       type: DataTypes.JSON,
       allowNull: true,
@@ -35,6 +39,15 @@ const Question = sequelize.define(
       allowNull: false,
     },
     tags: {
+      type: DataTypes.JSON,
+      allowNull: true,
+    },
+    heat: {
+      type: DataTypes.INTEGER,
+      allowNull: false,
+      defaultValue: 0,
+    },
+    sourceUrls: {
       type: DataTypes.JSON,
       allowNull: true,
     },

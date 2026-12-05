@@ -6,7 +6,7 @@ const { Op } = require("sequelize");
 const sequelize = require("../config/database");
 const { authMiddleware } = require("../middleware/auth");
 const { adminOnly } = require("../middleware/superAdmin");
-const { toBoundedInt, MAX_PAGE, parseIdList } = require("../utils/queryParams");
+const { toBoundedInt, MAX_PAGE, parseIdList, isPositiveIntParam } = require("../utils/queryParams");
 
 const VALID_DIFFICULTIES = ["easy", "medium", "hard"];
 
@@ -14,18 +14,22 @@ const VALID_DIFFICULTIES = ["easy", "medium", "hard"];
 // 例如 PUT 里带上 id 能把主键改掉（等于换掉一行），create 时带 id 能抢占自增号段。
 const QUESTION_FIELDS = [
   "title",
+  "codeSnippet",
   "options",
   "answer",
   "analysis",
   "difficulty",
   "categoryId",
   "tags",
+  "sourceUrls",
 ];
 const CATEGORY_FIELDS = ["name", "description"];
 
 const DEFAULT_PAGE_SIZE = 10;
 const MAX_PAGE_SIZE = 100;
+const MAX_QUESTION_HEAT = 2_147_483_647;
 const newestFirst = [["createdAt", "DESC"], ["id", "DESC"]];
+const hottestFirst = [["heat", "DESC"], ...newestFirst];
 
 /** 只取白名单里的字段（未传的保持 undefined，交给 Sequelize 用默认值/不更新）。 */
 function pickFields(body, allowed) {
@@ -40,6 +44,54 @@ function pickFields(body, allowed) {
 function isBlankText(value) {
   return typeof value !== "string" || !value.trim();
 }
+
+function isValidCodeSnippet(value) {
+  return (
+    value == null ||
+    (typeof value === "object" &&
+      !isBlankText(value.source) &&
+      typeof value.language === "string" &&
+      /^[a-z][a-z0-9-]{0,31}$/.test(value.language))
+  );
+}
+
+function validateSourceUrls(data) {
+  if (data.sourceUrls == null) return;
+  if (!Array.isArray(data.sourceUrls)) return "原始面试链接必须是一个列表";
+
+  const sourceUrls = new Map();
+  for (const [index, value] of data.sourceUrls.entries()) {
+    const invalidSourceUrl = `第 ${index + 1} 条原始链接必须是有效的 HTTP 或 HTTPS 链接`;
+    if (typeof value !== "string") return invalidSourceUrl;
+    const source = value.trim();
+    if (!source) continue;
+    if (source.length > 2048 || !/^https?:\/\//i.test(source)) return invalidSourceUrl;
+    try {
+      const url = new URL(source);
+      if (url.username || url.password) return invalidSourceUrl;
+      if (!sourceUrls.has(url.href)) sourceUrls.set(url.href, source);
+    } catch {
+      return invalidSourceUrl;
+    }
+  }
+  data.sourceUrls = sourceUrls.size ? [...sourceUrls.values()] : null;
+}
+
+function questionFilters({ categoryId, difficulty, keyword }) {
+  const where = {};
+  if (categoryId) where.categoryId = categoryId;
+  if (difficulty) where.difficulty = difficulty;
+  if (keyword) {
+    where[Op.or] = [
+      { title: { [Op.like]: `%${keyword}%` } },
+      { answer: { [Op.like]: `%${keyword}%` } },
+      { tags: { [Op.like]: `%${keyword}%` } },
+    ];
+  }
+  return where;
+}
+
+const questionOrder = (sort) => (sort === "heat" ? hottestFirst : newestFirst);
 
 /** 分类必须真实存在，避免建出查不到分类的孤儿题目（categoryId 在模型里是 NOT NULL）。 */
 async function categoryExists(categoryId) {
@@ -108,31 +160,17 @@ router.delete(
 
 // 题目列表支持筛选和搜索，分页参数先限制到有效范围。
 router.get("/", async (req, res) => {
-  const { categoryId, difficulty, keyword } = req.query;
   const page = toBoundedInt(req.query.page, { fallback: 1, max: MAX_PAGE });
   const limit = toBoundedInt(req.query.limit, {
     fallback: DEFAULT_PAGE_SIZE,
     max: MAX_PAGE_SIZE,
   });
-  const where = {};
-
-  if (categoryId) where.categoryId = categoryId;
-  if (difficulty) where.difficulty = difficulty;
-
-  if (keyword) {
-    where[Op.or] = [
-      { title: { [Op.like]: `%${keyword}%` } },
-      { answer: { [Op.like]: `%${keyword}%` } },
-      { tags: { [Op.like]: `%${keyword}%` } },
-    ];
-  }
-
   const questions = await Question.findAndCountAll({
-    where,
+    where: questionFilters(req.query),
     include: [{ model: Category, attributes: ["id", "name"] }],
     limit,
     offset: (page - 1) * limit,
-    order: newestFirst,
+    order: questionOrder(req.query.sort),
   });
 
   res.json({
@@ -142,6 +180,16 @@ router.get("/", async (req, res) => {
     // limit 保证 ≥1，所以这里不可能是 Infinity / null
     totalPages: Math.ceil(questions.count / limit),
   });
+});
+
+// 练习开始时记录题目顺序，之后的加热度操作只改变题库排序。
+router.get("/sequence", async (req, res) => {
+  const questions = await Question.findAll({
+    where: questionFilters(req.query),
+    order: questionOrder(req.query.sort),
+    attributes: ["id"],
+  });
+  res.json({ ids: questions.map(({ id }) => id) });
 });
 
 // 获取单个题目详情
@@ -198,12 +246,26 @@ router.get("/random/:count", async (req, res) => {
   res.json(questions);
 });
 
+router.post("/:id/heat", authMiddleware, async (req, res) => {
+  const id = req.params.id;
+  if (!isPositiveIntParam(id)) return res.status(404).json({ error: "题目不存在" });
+  await Question.increment("heat", {
+    where: { id, heat: { [Op.lt]: MAX_QUESTION_HEAT } },
+  });
+  const question = await Question.findByPk(id, { attributes: ["heat"] });
+  if (!question) return res.status(404).json({ error: "题目不存在" });
+  res.json({ heat: question.heat });
+});
+
 // 创建题目
 router.post("/", authMiddleware, adminOnly, async (req, res) => {
   const data = pickFields(req.body, QUESTION_FIELDS);
 
   if (isBlankText(data.title)) {
     return res.status(400).json({ error: "题目标题不能为空" });
+  }
+  if (!isValidCodeSnippet(data.codeSnippet)) {
+    return res.status(400).json({ error: "题目代码或语言格式无效" });
   }
   if (isBlankText(data.answer)) {
     return res.status(400).json({ error: "题目答案不能为空" });
@@ -214,6 +276,8 @@ router.post("/", authMiddleware, adminOnly, async (req, res) => {
   if (data.categoryId === undefined || data.categoryId === null) {
     return res.status(400).json({ error: "请选择分类" });
   }
+  const sourceError = validateSourceUrls(data);
+  if (sourceError) return res.status(400).json({ error: sourceError });
   if (!(await categoryExists(data.categoryId))) {
     return res.status(400).json({ error: "分类不存在" });
   }
@@ -232,12 +296,17 @@ router.put("/:id", authMiddleware, adminOnly, async (req, res) => {
   if (data.title !== undefined && isBlankText(data.title)) {
     return res.status(400).json({ error: "题目标题不能为空" });
   }
+  if (!isValidCodeSnippet(data.codeSnippet)) {
+    return res.status(400).json({ error: "题目代码或语言格式无效" });
+  }
   if (data.answer !== undefined && isBlankText(data.answer)) {
     return res.status(400).json({ error: "题目答案不能为空" });
   }
   if (data.difficulty && !VALID_DIFFICULTIES.includes(data.difficulty)) {
     return res.status(400).json({ error: "无效的难度等级" });
   }
+  const sourceError = validateSourceUrls(data);
+  if (sourceError) return res.status(400).json({ error: sourceError });
   if (data.categoryId !== undefined) {
     if (data.categoryId === null || !(await categoryExists(data.categoryId))) {
       return res.status(400).json({ error: "分类不存在" });
