@@ -14,6 +14,7 @@
     "test:platform": "node scripts/integration-platform.js",
     "login": "node scripts/site-login/index.js",
     "schema:check": "node scripts/schema-check.js",
+    "docs:import": "node scripts/import-docs.js --apply",
     "reset:market": "node scripts/reset-market-apps.js"
   },
   "dependencies": {

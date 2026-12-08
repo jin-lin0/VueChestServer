@@ -50,6 +50,7 @@ app.use("/api/bilibili", bilibiliRouter);
 // 面试题库路由 - 管理操作需要认证
 const questionsRouter = require("./routes/questions");
 app.use("/api/questions", questionsRouter);
+app.use("/api/docs", require("./routes/docs"));
 
 // 应用市场路由
 const marketRouter = require("./routes/market");
