@@ -1,5 +1,4 @@
-const { execFileSync } = require("node:child_process");
-const { resolve } = require("node:path");
+const { readFileSync } = require("node:fs");
 const sequelize = require("../config/database");
 const DocumentFolder = require("../models/documentFolder");
 const Document = require("../models/document");
@@ -22,23 +21,27 @@ async function insertMissing(model, rows, transaction) {
 async function main() {
   const args = process.argv.slice(2);
   const apply = args.includes("--apply");
-  const checkout = args.find((arg) => !arg.startsWith("--"));
-  const frontend = checkout ? resolve(checkout) : resolve(__dirname, "../../VueChest");
-  const catalogScript = resolve(frontend, "scripts/knowledge/generate-doc-catalog.mjs");
-  execFileSync(process.execPath, [catalogScript], { cwd: frontend, stdio: "inherit" });
-  const exporter = resolve(frontend, "scripts/knowledge/export-docs.mjs");
-  const { folders, documents } = JSON.parse(execFileSync(process.execPath, [exporter], {
-    cwd: frontend,
-    encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
-  }));
-  const folderIds = new Set(folders.map(({ id }) => id));
+  const snapshot = args.find((arg) => !arg.startsWith("--"));
+  if (!snapshot) throw new Error("请提供 pnpm docs:export 生成的 JSON 快照路径");
+  const { folders, documents } = JSON.parse(readFileSync(snapshot === "-" ? 0 : snapshot, "utf8"));
+  if (!Array.isArray(folders) || !Array.isArray(documents)) throw new Error("无效的文档快照");
+  const foldersById = new Map(folders.map((folder) => [folder.id, folder]));
   const documentIds = new Set(documents.map(({ id }) => id));
-  if (folderIds.size !== folders.length || documentIds.size !== documents.length) {
+  if (foldersById.size !== folders.length || documentIds.size !== documents.length) {
     throw new Error("文档或目录标识重复");
   }
+  for (const folder of folders) {
+    const parent = foldersById.get(folder.parentId);
+    if ((folder.collection !== "help" && folder.collection !== "kb") ||
+        (folder.parentId !== null && (!parent || parent.parentId !== null || parent.collection !== folder.collection))) {
+      throw new Error(`目录关系无效：${folder.id}`);
+    }
+  }
   for (const { id, folderId, title, markdown } of documents) {
-    if (!folderIds.has(folderId) || !title || title.length > 200 || !markdown.trim() ||
+    const folder = foldersById.get(folderId);
+    if (!folder || (folder.collection === "kb" && !folder.parentId) ||
+        typeof title !== "string" || !title.trim() || title.length > 200 ||
+        typeof markdown !== "string" || !markdown.trim() ||
         Buffer.byteLength(markdown) > 1024 * 1024 || id.length > 120 ||
         !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) {
       throw new Error(`文档数据无效：${id}`);

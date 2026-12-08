@@ -4,7 +4,7 @@ const { OptimisticLockError } = require("sequelize");
 const Document = require("../models/document");
 const DocumentFolder = require("../models/documentFolder");
 const { authMiddleware } = require("../middleware/auth");
-const { adminOnly } = require("../middleware/superAdmin");
+const { adminOnly, superAdminOnly } = require("../middleware/superAdmin");
 
 const router = express.Router();
 const DOCUMENT_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -80,6 +80,25 @@ function documentConflict(res) {
   return res.status(409).json({ error: "文档已被更新。请保留当前修改，重新打开文档后再保存" });
 }
 
+async function deleteDocument(req, res) {
+  const { collection, id } = req.params;
+  if ((collection !== "help" && collection !== "kb") || id.length > 120 || !DOCUMENT_ID.test(id)) {
+    return res.status(404).json({ error: "文档不存在" });
+  }
+  const document = await Document.findByPk(id, {
+    attributes: ["id", "folderId", "version"],
+    include: [inCollection(collection)],
+  });
+  if (!document) return res.status(404).json({ error: "文档不存在" });
+
+  const version = req.body?.version;
+  if (version === document.version) {
+    const deleted = await Document.destroy({ where: { id: document.id, folderId: document.folderId, version } });
+    if (deleted) return res.json({ message: "文档已删除" });
+  }
+  res.status(409).json({ error: "文档已被更新，请重新打开后再删除" });
+}
+
 router.get("/help", (req, res) => readCatalog("help", res));
 router.get("/help/:id", (req, res) => readDocument("help", req, res));
 
@@ -94,5 +113,6 @@ router.use("/kb", knowledge);
 
 router.post("/admin/:collection", authMiddleware, adminOnly, saveDocument);
 router.put("/admin/:collection/:id", authMiddleware, adminOnly, saveDocument);
+router.delete("/admin/:collection/:id", authMiddleware, superAdminOnly, deleteDocument);
 
 module.exports = router;

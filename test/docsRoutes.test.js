@@ -30,7 +30,8 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
   const inCollection = (row, collection) => folders.some(
     (folder) => folder.id === row.folderId && folder.collection === collection,
   );
-  t.mock.method(User, "findByPk", async (id) => ({ id, isActive: true, role: id === 1 ? "admin" : "user" }));
+  const roles = { 1: "admin", 2: "user", 3: "super_admin" };
+  t.mock.method(User, "findByPk", async (id) => ({ id, isActive: true, role: roles[id] }));
   t.mock.method(UserSession, "findOne", async () => ({
     expiresAt: new Date(Date.now() + 60_000), lastActiveAt: new Date(),
   }));
@@ -55,6 +56,12 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
     const row = { ...values, version: 0 };
     rows.push(row);
     return row;
+  });
+  t.mock.method(Document, "destroy", async ({ where }) => {
+    const index = rows.findIndex((row) => Object.entries(where).every(([key, value]) => row[key] === value));
+    if (index < 0) return 0;
+    rows.splice(index, 1);
+    return 1;
   });
 
   const app = express();
@@ -101,4 +108,14 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
   const { data: createdDoc } = await created.json();
   assert.match(createdDoc.id, /^[a-f0-9-]{36}$/);
   assert.equal((await request(`/help/${createdDoc.id}`)).status, 200);
+
+  const deletion = { method: "DELETE", body: { version: createdDoc.version } };
+  const deletionPath = `/admin/help/${createdDoc.id}`;
+  assert.equal((await request(deletionPath, deletion)).status, 401);
+  assert.equal((await request(deletionPath, { ...deletion, userId: 1 })).status, 403);
+  assert.equal((await request(deletionPath, { ...deletion, userId: 2 })).status, 403);
+  assert.equal((await request(`/admin/kb/${createdDoc.id}`, { ...deletion, userId: 3 })).status, 404);
+  assert.equal((await request(deletionPath, { ...deletion, userId: 3, body: { version: 5 } })).status, 409);
+  assert.equal((await request(deletionPath, { ...deletion, userId: 3 })).status, 200);
+  assert.equal((await request(`/help/${createdDoc.id}`)).status, 404);
 });
