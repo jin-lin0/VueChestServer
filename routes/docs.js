@@ -8,7 +8,7 @@ const { adminOnly, superAdminOnly } = require("../middleware/superAdmin");
 
 const router = express.Router();
 const DOCUMENT_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const DOCUMENT_FIELDS = ["id", "folderId", "title", "sortOrder"];
+const DOCUMENT_FIELDS = ["id", "folderId", "title", "sortOrder", "version"];
 const FOLDER_FIELDS = ["id", "parentId", "title", "sortOrder"];
 const catalogOrder = [["sortOrder", "ASC"], ["title", "ASC"], ["id", "ASC"]];
 
@@ -26,7 +26,7 @@ async function readCatalog(collection, res) {
 
 async function readDocument(collection, req, res) {
   const document = await Document.findByPk(req.params.id, {
-    attributes: [...DOCUMENT_FIELDS, "markdown", "version"],
+    attributes: [...DOCUMENT_FIELDS, "markdown"],
     include: [inCollection(collection)],
   });
   if (!document) return res.status(404).json({ error: "文档不存在" });

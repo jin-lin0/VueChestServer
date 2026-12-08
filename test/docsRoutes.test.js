@@ -95,6 +95,7 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
   const saved = await request("/admin/help/intro", { method: "PUT", userId: 1, body: update });
   assert.equal(saved.status, 200);
   assert.equal((await saved.json()).data.version, 1);
+  assert.equal((await (await request("/help")).json()).data.documents[0].version, 1);
   const conflict = await request("/admin/help/intro", { method: "PUT", userId: 1, body: update });
   assert.equal(conflict.status, 409);
   assert.equal((await (await request("/help/intro")).json()).data.markdown, update.markdown);
