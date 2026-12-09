@@ -54,13 +54,15 @@ async function withMarketRouter(query, run) {
     "../models/appComment": {},
     "../middleware/auth": {
       authMiddleware: (_req, _res, next) => next(),
-      // 游客（非管理员）
       optionalAuth: (req, _res, next) => {
-        req.user = undefined;
+        req.user = req.headers.authorization === "Bearer admin" ? { role: "admin" } : undefined;
         next();
       },
     },
-    "../middleware/superAdmin": { adminOnly: (_q, _s, n) => n(), isAdmin: () => false },
+    "../middleware/superAdmin": {
+      adminOnly: (_q, _s, n) => n(),
+      isAdmin: (user) => user?.role === "admin",
+    },
     "../utils/r2": { publicUrl: () => "", headObject: async () => null, deleteObject: async () => {} },
     "../utils/bundleIntegrity": { normalizeSha256: (v) => v, assertObjectIntegrity: () => {} },
     "../utils/permissions": { parsePermissions: () => [], serializePermissions: () => "" },
@@ -186,6 +188,19 @@ test("批量查询保留隐藏但已审核的应用，排除未审核应用", as
       assert.deepEqual(body.data.items.map((item) => item.id), [1]);
     },
   );
+});
+
+test("只有后台应用列表可按审核状态筛选", async () => {
+  await withMarketRouter({}, async ({ base, calls }) => {
+    const url = `${base}/api/market/apps?status=pending`;
+    const headers = { Authorization: "Bearer admin" };
+    assert.equal((await fetch(url)).status, 200);
+    assert.deepEqual(calls.at(-1).where, { status: "approved", isListed: true });
+    assert.equal((await fetch(url, { headers })).status, 200);
+    assert.deepEqual(calls.at(-1).where, { status: "pending" });
+    assert.equal((await fetch(`${url}&ids=1`, { headers })).status, 200);
+    assert.equal(calls.at(-1).where.status, undefined);
+  });
 });
 
 test("ids 数量截断到 100，挡住 ?ids=1,2,...（一万个）", async () => {

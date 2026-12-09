@@ -9,7 +9,7 @@ const router = express.Router();
 
 // 获取用户列表
 router.get("/", authMiddleware, superAdminOnly, async (req, res) => {
-  const { page, limit, role, keyword } = req.query;
+  const { page, limit, role, keyword, active } = req.query;
   // 同上：`Math.max(1, parseInt("abc"))` 是 NaN，会让 OFFSET 变成非法 SQL。
   const pageNum = toBoundedInt(page, { fallback: 1, max: MAX_PAGE });
   const limitNum = toBoundedInt(limit, { fallback: 20, max: 50 });
@@ -17,6 +17,11 @@ router.get("/", authMiddleware, superAdminOnly, async (req, res) => {
 
   const where = {};
   if (role) where.role = role;
+  if (active === "true") {
+    where.isActive = true;
+  } else if (active === "false") {
+    where.isActive = false;
+  }
   if (keyword) {
     where[Op.or] = [
       { username: { [Op.like]: `%${keyword}%` } },

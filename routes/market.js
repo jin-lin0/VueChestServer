@@ -135,7 +135,7 @@ const APP_LIST_ATTRIBUTES = [
 
 // 获取应用列表（公开市场只返回已通过的应用）
 router.get("/apps", optionalAuth, async (req, res) => {
-  const { category, keyword, page, limit, ids } = req.query;
+  const { category, keyword, page, limit, ids, status } = req.query;
   // 分页参数限制为有效范围，避免非法 OFFSET 或 LIMIT。
   const pageNum = toBoundedInt(page, { fallback: 1, max: MAX_PAGE });
   const limitNum = toBoundedInt(limit, { fallback: 20, max: 50 });
@@ -150,6 +150,8 @@ router.get("/apps", optionalAuth, async (req, res) => {
     where.status = "approved";
     // 目录隐藏不影响已安装用户获取元信息，与详情接口保持一致。
     if (batchIds === null) where.isListed = true;
+  } else if (batchIds === null && ["pending", "approved", "rejected"].includes(status)) {
+    where.status = status;
   }
   if (category) {
     where.category = category;
