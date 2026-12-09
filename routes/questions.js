@@ -6,7 +6,13 @@ const { Op } = require("sequelize");
 const sequelize = require("../config/database");
 const { authMiddleware } = require("../middleware/auth");
 const { adminOnly } = require("../middleware/superAdmin");
-const { toBoundedInt, MAX_PAGE, parseIdList, isPositiveIntParam } = require("../utils/queryParams");
+const {
+  toBoundedInt,
+  MAX_PAGE,
+  MAX_BATCH_IDS,
+  parseIdList,
+  isPositiveIntParam,
+} = require("../utils/queryParams");
 
 const VALID_DIFFICULTIES = ["easy", "medium", "hard"];
 
@@ -314,6 +320,29 @@ router.put("/:id", authMiddleware, adminOnly, async (req, res) => {
   }
   await question.update(data);
   res.json(question);
+});
+
+router.post("/batch-category", authMiddleware, adminOnly, async (req, res) => {
+  const { ids, categoryId } = req.body ?? {};
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return res.status(400).json({ error: "请选择要移动的题目" });
+  }
+  if (ids.length > MAX_BATCH_IDS || ids.some((id) => !Number.isSafeInteger(id) || id < 1)) {
+    return res.status(400).json({ error: `请选择有效题目，每次最多移动 ${MAX_BATCH_IDS} 道` });
+  }
+  if (!Number.isSafeInteger(categoryId) || categoryId < 1) {
+    return res.status(400).json({ error: "请选择有效的目标分类" });
+  }
+  if (!(await categoryExists(categoryId))) {
+    return res.status(400).json({ error: "目标分类不存在" });
+  }
+
+  const questionIds = [...new Set(ids)];
+  const [moved] = await Question.update(
+    { categoryId },
+    { where: { id: { [Op.in]: questionIds }, categoryId: { [Op.ne]: categoryId } } },
+  );
+  res.json({ data: { requested: questionIds.length, moved } });
 });
 
 // 一次请求删除多道题，返回实际删除数量。

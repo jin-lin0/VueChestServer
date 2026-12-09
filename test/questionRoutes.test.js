@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const express = require("express");
 const { Op } = require("sequelize");
+const { adminOnly } = require("../middleware/superAdmin");
 
 async function withQuestionRouter(run, options = {}) {
   const paths = {
@@ -19,7 +20,17 @@ async function withQuestionRouter(run, options = {}) {
     require.cache[path] = { id: path, filename: path, loaded: true, exports };
   };
 
-  const calls = { create: [], update: [], increment: [], findPk: [], list: [], sequence: [], random: [], destroy: [] };
+  const calls = {
+    create: [],
+    update: [],
+    bulkUpdate: [],
+    increment: [],
+    findPk: [],
+    list: [],
+    sequence: [],
+    random: [],
+    destroy: [],
+  };
   const categories = options.categories ?? [{ id: 1, name: "前端" }];
 
   put(paths.auth, {
@@ -27,13 +38,12 @@ async function withQuestionRouter(run, options = {}) {
       if (!req.headers.authorization) {
         return res.status(401).json({ error: "未授权" });
       }
-      req.user = { id: 1, role: "admin" };
+      req.user = { id: 1, role: options.role ?? "admin" };
       next();
     },
   });
   put(paths.superAdmin, {
-    adminOnly: (req, res, next) => next(),
-    superAdminOnly: (req, res, next) => next(),
+    adminOnly,
   });
   put(paths.database, { random: () => "RAND()" });
 
@@ -80,6 +90,15 @@ async function withQuestionRouter(run, options = {}) {
     create: async (values) => {
       calls.create.push({ model: "Question", values: { ...values } });
       return makeRow({ id: 100, ...values });
+    },
+    update: async (patch, query) => {
+      calls.bulkUpdate.push({ patch, query });
+      const { id: wanted, categoryId: currentCategory } = query.where;
+      const matching = questions.filter(
+        (item) => wanted[Op.in].includes(item.id) && item.categoryId !== currentCategory[Op.ne],
+      );
+      for (const item of matching) Object.assign(item, patch);
+      return [matching.length];
     },
     count: async () => 0,
     findAndCountAll: async (query) => {
@@ -541,4 +560,58 @@ test("批量删除仍然要求管理员身份", async () => {
     });
     assert.equal(res.status, 401);
   });
+});
+
+test("批量改分类只更新选中题目的分类，重复提交不会重复计数", async () => {
+  const questions = [
+    { id: 7, categoryId: 1, title: "题目", heat: 4 },
+    { id: 8, categoryId: 2 },
+    { id: 10, categoryId: 1 },
+  ];
+  await withQuestionRouter(async (baseUrl, calls) => {
+    const path = "/api/questions/batch-category";
+    const payload = { ids: [7, 7, 8, 9], categoryId: 2, title: "不应写入" };
+    const res = await send(baseUrl, path, "POST", payload);
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).data, { requested: 3, moved: 1 });
+    assert.deepEqual(calls.bulkUpdate, [{
+      patch: { categoryId: 2 },
+      query: { where: { id: { [Op.in]: [7, 8, 9] }, categoryId: { [Op.ne]: 2 } } },
+    }]);
+    assert.deepEqual(questions[0], { id: 7, categoryId: 2, title: "题目", heat: 4 });
+    assert.equal(questions[2].categoryId, 1);
+
+    const retry = await send(baseUrl, path, "POST", payload);
+    assert.equal(retry.status, 200);
+    assert.deepEqual((await retry.json()).data, { requested: 3, moved: 0 });
+  }, { questions, categories: [{ id: 1 }, { id: 2 }] });
+});
+
+test("批量改分类拒绝空选择、无效或超量 ID 以及不存在的目标分类", async () => {
+  await withQuestionRouter(async (baseUrl, calls) => {
+    const path = "/api/questions/batch-category";
+    for (const payload of [
+      { ids: [], categoryId: 1 },
+      { ids: [7, "8"], categoryId: 1 },
+      { ids: Array.from({ length: 101 }, (_, index) => index + 1), categoryId: 1 },
+      { ids: [7], categoryId: 1.5 },
+      { ids: [7], categoryId: 404 },
+    ]) {
+      const res = await send(baseUrl, path, "POST", payload);
+      assert.equal(res.status, 400);
+    }
+    assert.equal(calls.bulkUpdate.length, 0);
+  });
+});
+
+test("批量改分类仅允许管理员调用", async () => {
+  await withQuestionRouter(async (baseUrl, calls) => {
+    const path = "/api/questions/batch-category";
+    const payload = { ids: [7], categoryId: 1 };
+    const anonymous = await fetch(`${baseUrl}${path}`, { method: "POST" });
+    assert.equal(anonymous.status, 401);
+    const member = await send(baseUrl, path, "POST", payload);
+    assert.equal(member.status, 403);
+    assert.equal(calls.bulkUpdate.length, 0);
+  }, { role: "user" });
 });
