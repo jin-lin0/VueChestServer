@@ -2,68 +2,80 @@ const express = require("express");
 const { Op, fn, col } = require("sequelize");
 const VisitLog = require("../models/visitLog");
 const MarketApp = require("../models/marketApp");
+const MarketAppVersion = require("../models/marketAppVersion");
+const AppReport = require("../models/appReport");
 const Question = require("../models/question");
+const Category = require("../models/category");
+const { buildDateRange, toDateKey } = require("../services/developerAnalytics");
 const { authMiddleware } = require("../middleware/auth");
 const { adminOnly } = require("../middleware/superAdmin");
 
 const router = express.Router();
+const VISIT_TREND_DAYS = 30;
+const REGION_LIMIT = 6;
 
-const todayStart = () => new Date().toISOString().slice(0, 10);
-
-async function todayCreatedCount(model) {
-  return model.count({
-    where: {
-      createdAt: { [Op.gte]: todayStart() },
-    },
+async function topRegions(dimension) {
+  const visits = fn("SUM", col("count"));
+  const rows = await VisitLog.findAll({
+    attributes: [dimension, [visits, "total"]],
+    where: { [dimension]: { [Op.ne]: "" } },
+    group: [dimension],
+    order: [[visits, "DESC"], [dimension, "ASC"]],
+    limit: REGION_LIMIT,
+    raw: true,
   });
-}
-
-async function totalCreatedCount(model) {
-  return model.count();
+  return rows.map((row) => ({ name: row[dimension], total: Number(row.total) }));
 }
 
 router.get("/dashboard", authMiddleware, adminOnly, async (req, res) => {
-  const todayApps = await todayCreatedCount(MarketApp);
-  const todayQuestions = await todayCreatedCount(Question);
-
-  const todayVisits = await VisitLog.sum("count", {
-    where: { date: todayStart() },
-  });
-  const totalVisits = await VisitLog.sum("count");
-
-  // 访问地域分布：按国家/城市聚合访问次数（visitLogger 已写入 country/city）
-  const topCountries = await VisitLog.findAll({
-    attributes: ["country", [fn("SUM", col("count")), "total"]],
-    where: { country: { [Op.ne]: "" } },
-    group: ["country"],
-    order: [[fn("SUM", col("count")), "DESC"]],
-    limit: 10,
-  }).then((rows) =>
-    rows.map((r) => ({ country: r.country, total: Number(r.get("total")) })),
-  );
-
-  const topCities = await VisitLog.findAll({
-    attributes: ["city", [fn("SUM", col("count")), "total"]],
-    where: { city: { [Op.ne]: "" } },
-    group: ["city"],
-    order: [[fn("SUM", col("count")), "DESC"]],
-    limit: 10,
-  }).then((rows) =>
-    rows.map((r) => ({ city: r.city, total: Number(r.get("total")) })),
-  );
+  const { from, to, dates } = buildDateRange(VISIT_TREND_DAYS);
+  const createdToday = { where: { createdAt: { [Op.gte]: new Date(to) } } };
+  const [
+    totalApps,
+    todayNewApps,
+    totalQuestions,
+    todayNewQuestions,
+    totalCategories,
+    pendingVersions,
+    openReports,
+    totalVisits,
+    dailyVisits,
+    countries,
+    cities,
+  ] = await Promise.all([
+    MarketApp.count(),
+    MarketApp.count(createdToday),
+    Question.count(),
+    Question.count(createdToday),
+    Category.count(),
+    MarketAppVersion.count({ where: { reviewStatus: "pending" } }),
+    AppReport.count({ where: { status: "open" } }),
+    VisitLog.sum("count"),
+    VisitLog.findAll({
+      attributes: ["date", [fn("SUM", col("count")), "total"]],
+      where: { date: { [Op.between]: [from, to] } },
+      group: ["date"],
+      raw: true,
+    }),
+    topRegions("country"),
+    topRegions("city"),
+  ]);
+  const visitsByDate = new Map(dailyVisits.map(({ date, total }) => [toDateKey(date), Number(total)]));
 
   res.json({
     success: true,
     data: {
-      todayNewApps: todayApps,
-      todayNewQuestions: todayQuestions,
-      todayVisits: todayVisits || 0,
-      totalVisits: totalVisits || 0,
-      totalApps: await totalCreatedCount(MarketApp),
-      geo: {
-        countries: topCountries,
-        cities: topCities,
-      },
+      totalApps,
+      todayNewApps,
+      totalQuestions,
+      todayNewQuestions,
+      totalCategories,
+      pendingVersions,
+      openReports,
+      todayVisits: visitsByDate.get(to) ?? 0,
+      totalVisits: Number(totalVisits ?? 0),
+      visitTrend: dates.map((date) => ({ date, count: visitsByDate.get(date) ?? 0 })),
+      geo: { countries, cities },
     },
   });
 });
