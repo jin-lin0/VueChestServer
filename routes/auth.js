@@ -37,6 +37,12 @@ const { tooManyRequests } = require("../middleware/rateLimit");
 
 const router = express.Router();
 
+function authUserInfo(user) {
+  const info = user.toJSON();
+  delete info.installedApps;
+  return info;
+}
+
 // 简单邮箱格式校验
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -190,7 +196,7 @@ router.post("/register", async (req, res) => {
     message: "注册成功",
     data: {
       token,
-      user: user.toJSON(),
+      user: authUserInfo(user),
       expiresIn: 7 * 24 * 60 * 60,
     },
   });
@@ -365,7 +371,7 @@ router.post("/login", async (req, res) => {
     message: "登录成功",
     data: {
       token,
-      user: user.toJSON(),
+      user: authUserInfo(user),
       expiresIn: 7 * 24 * 60 * 60,
     },
   });
@@ -384,7 +390,7 @@ router.get("/me", authMiddleware, async (req, res) => {
 
   res.json({
     success: true,
-    data: user.toJSON(),
+    data: authUserInfo(user),
   });
 });
 
@@ -495,7 +501,7 @@ router.put("/me", authMiddleware, async (req, res) => {
 
   res.json({
     success: true,
-    data: user.toJSON(),
+    data: authUserInfo(user),
   });
 });
 
