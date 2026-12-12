@@ -452,16 +452,26 @@ test("热度排序在数据库分页前生效，同热度保留原有顺序", as
 
 test("练习顺序接口仅查询 ID，筛选与排序和题目列表一致", async () => {
   await withQuestionRouter(async (baseUrl, calls) => {
-    const query = "?sort=heat&categoryId=1&difficulty=easy&keyword=vue";
-    assert.equal((await fetch(`${baseUrl}/api/questions${query}`)).status, 200);
-    const sequence = await fetch(`${baseUrl}/api/questions/sequence${query}`);
-    assert.equal(sequence.status, 200);
-    assert.deepEqual(await sequence.json(), { ids: [7] });
-    assert.deepEqual(calls.sequence[0], {
-      attributes: ["id"],
-      where: calls.list[0].where,
-      order: calls.list[0].order,
-    });
+    const matches = { [Op.like]: "%vue%" };
+    const scopes = [
+      ["", { [Op.or]: [{ title: matches }, { answer: matches }, { tags: matches }] }],
+      ["&searchScope=title", { title: matches }],
+    ];
+    for (const [scope, expectedMatch] of scopes) {
+      const query = `?sort=heat&categoryId=1&difficulty=easy&keyword=vue${scope}`;
+      assert.equal((await fetch(`${baseUrl}/api/questions${query}`)).status, 200);
+      const list = calls.list.at(-1);
+      assert.deepEqual(list.where, { categoryId: "1", difficulty: "easy", ...expectedMatch });
+
+      const sequence = await fetch(`${baseUrl}/api/questions/sequence${query}`);
+      assert.equal(sequence.status, 200);
+      assert.deepEqual(await sequence.json(), { ids: [7] });
+      assert.deepEqual(calls.sequence.at(-1), {
+        attributes: ["id"],
+        where: list.where,
+        order: list.order,
+      });
+    }
   });
 });
 

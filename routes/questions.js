@@ -83,15 +83,20 @@ function validateSourceUrls(data) {
   data.sourceUrls = sourceUrls.size ? [...sourceUrls.values()] : null;
 }
 
-function questionFilters({ categoryId, difficulty, keyword }) {
+function questionFilters({ categoryId, difficulty, keyword, searchScope }) {
   const where = {};
   if (categoryId) where.categoryId = categoryId;
   if (difficulty) where.difficulty = difficulty;
-  if (keyword) {
+  if (!keyword) return where;
+
+  const matchesKeyword = { [Op.like]: `%${keyword}%` };
+  if (searchScope === "title") {
+    where.title = matchesKeyword;
+  } else {
     where[Op.or] = [
-      { title: { [Op.like]: `%${keyword}%` } },
-      { answer: { [Op.like]: `%${keyword}%` } },
-      { tags: { [Op.like]: `%${keyword}%` } },
+      { title: matchesKeyword },
+      { answer: matchesKeyword },
+      { tags: matchesKeyword },
     ];
   }
   return where;
