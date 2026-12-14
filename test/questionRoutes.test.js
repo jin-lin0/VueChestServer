@@ -8,6 +8,7 @@ async function withQuestionRouter(run, options = {}) {
   const paths = {
     auth: require.resolve("../middleware/auth"),
     superAdmin: require.resolve("../middleware/superAdmin"),
+    source: require.resolve("../models/interviewSource"),
     question: require.resolve("../models/question"),
     category: require.resolve("../models/category"),
     database: require.resolve("../config/database"),
@@ -46,6 +47,11 @@ async function withQuestionRouter(run, options = {}) {
     adminOnly,
   });
   put(paths.database, { random: () => "RAND()" });
+  const sources = new Map();
+  put(paths.source, {
+    findAll: async () => [...sources.values()],
+    upsert: async (row) => sources.set(row.urlHash, row),
+  });
 
   const makeRow = (values) => ({
     ...values,
@@ -100,12 +106,14 @@ async function withQuestionRouter(run, options = {}) {
       for (const item of matching) Object.assign(item, patch);
       return [matching.length];
     },
-    count: async () => 0,
+    count: async ({ where }) => questions.filter((q) => where.id[Op.in].includes(q.id)).length,
     findAndCountAll: async (query) => {
       calls.list.push(query);
       return { rows: [], count: options.total ?? 1 };
     },
     findAll: async (query) => {
+      if (query.attributes?.includes("sourceUrls")) return questions;
+      if (query.attributes?.includes("title")) return questions.filter((q) => query.where.id[Op.in].includes(q.id));
       if (query.attributes?.includes("id")) {
         calls.sequence.push(query);
         return questions.map(({ id }) => ({ id }));
@@ -624,4 +632,56 @@ test("批量改分类仅允许管理员调用", async () => {
     assert.equal(member.status, 403);
     assert.equal(calls.bulkUpdate.length, 0);
   }, { role: "user" });
+});
+
+test("追问去重并保留顺序，禁止自引用、未知题目与无效用例", async () => {
+  const questions = [{ id: 7, title: "原题", followUpIds: [9, 8, 6] }, { id: 8, title: "A" }, { id: 9, title: "B" }];
+  await withQuestionRouter(async (baseUrl, calls) => {
+    const path = "/api/questions/7";
+    const detail = await (await fetch(baseUrl + path)).json();
+    assert.deepEqual(detail.followUps, [questions[2], questions[1]]);
+    const practice = { mode: "implement", starter: "function sum() {}", tests: [{ expression: "sum(1, 2)", expected: "3" }] };
+    for (const data of [{ followUpIds: [7] }, { followUpIds: [999] }, { followUpIds: ["8"] },
+      { practice: { ...practice, tests: [{ expression: "a()", expected: "NaN" }] } },
+      { practice: { ...practice, mode: "predict", tests: [] } }]) {
+      assert.equal((await send(baseUrl, path, "PUT", data)).status, 400);
+    }
+    assert.equal((await send(baseUrl, path, "PUT", { followUpIds: [9, 8, 9], practice })).status, 200);
+    assert.deepEqual(calls.update[0].patch, { followUpIds: [9, 8], practice });
+  }, { questions });
+});
+
+test("原帖去重、共用面经信息、按指定题序练习，校验日期与权限", async () => {
+  const url = "https://www.nowcoder.com/discuss/123";
+  const questions = [
+    { id: 7, title: "A", sourceUrls: [url, url + "?type=2#reply", "javascript:void(0)"] },
+    { id: 8, title: "B", sourceUrls: [url + "?utm_source=test"] },
+  ];
+  const path = "/api/questions/interviews";
+  const info = { url, company: "示例", date: "2026-02-28", questionOrder: [8, 7] };
+  await withQuestionRouter(async (baseUrl) => {
+    assert.equal((await send(baseUrl, path, "PUT", { ...info, date: "2026-02-29" })).status, 400);
+    assert.equal((await send(baseUrl, path, "PUT", info)).status, 200);
+    const groups = await (await fetch(baseUrl + path)).json();
+    assert.deepEqual(groups, [{ url, company: "示例", position: "", round: "", date: info.date,
+      questions: [{ id: 8, title: "B" }, { id: 7, title: "A" }] }]);
+  }, { questions });
+  await withQuestionRouter(async (baseUrl) => {
+    assert.equal((await send(baseUrl, path, "PUT", info)).status, 403);
+  }, { role: "user" });
+});
+
+test("手写题范围和搜索条件可叠加，列表与练习顺序一致", async () => {
+  await withQuestionRouter(async (baseUrl, calls) => {
+    const query = "?practice=1&keyword=JS";
+    await fetch(baseUrl + "/api/questions" + query);
+    await fetch(baseUrl + "/api/questions/sequence" + query);
+    const where = calls.list[0].where;
+    assert.ok(where[Op.or]);
+    assert.deepEqual(where[Op.and][0][Op.or], [
+      { practice: { [Op.ne]: null } },
+      { title: { [Op.like]: "%手写%" } },
+    ]);
+    assert.deepEqual(where, calls.sequence[0].where);
+  });
 });

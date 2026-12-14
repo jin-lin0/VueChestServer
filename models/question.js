@@ -18,6 +18,8 @@ const Question = sequelize.define(
       type: DataTypes.JSON,
       allowNull: true,
     },
+    followUpIds: { type: DataTypes.JSON, allowNull: true },
+    practice: { type: DataTypes.JSON, allowNull: true },
     options: {
       type: DataTypes.JSON,
       allowNull: true,

@@ -2,6 +2,8 @@ const express = require("express");
 const router = express.Router();
 const Question = require("../models/question");
 const Category = require("../models/category");
+const InterviewSource = require("../models/interviewSource");
+const { groupInterviews, parseSource, validPractice } = require("../utils/interview");
 const { Op } = require("sequelize");
 const sequelize = require("../config/database");
 const { authMiddleware } = require("../middleware/auth");
@@ -21,6 +23,8 @@ const VALID_DIFFICULTIES = ["easy", "medium", "hard"];
 const QUESTION_FIELDS = [
   "title",
   "codeSnippet",
+  "followUpIds",
+  "practice",
   "options",
   "answer",
   "analysis",
@@ -83,10 +87,46 @@ function validateSourceUrls(data) {
   data.sourceUrls = sourceUrls.size ? [...sourceUrls.values()] : null;
 }
 
-function questionFilters({ categoryId, difficulty, keyword, searchScope }) {
+async function validateTraining(data, id) {
+  if (!validPractice(data.practice)) return "请检查手写练习的模式、初始代码和测试用例";
+  const ids = data.followUpIds;
+  if (ids == null) return;
+  if (!Array.isArray(ids) || ids.length > 30 ||
+      ids.some((item) => !Number.isSafeInteger(item) || item < 1 || item === id)) {
+    return "最多关联 30 道追问，不能关联自身";
+  }
+  data.followUpIds = [...new Set(ids)];
+  if (!ids.length) return;
+  const count = await Question.count({ where: { id: { [Op.in]: data.followUpIds } } });
+  if (count !== data.followUpIds.length) return "关联的追问题目不存在";
+}
+
+// 批量解析标题，避免为列表中每一道题分别查询。已删除的追问自动从返回结果中移除。
+async function withFollowUps(rows) {
+  const ids = [...new Set(rows.flatMap((row) => row.followUpIds ?? []))];
+  if (!ids.length) return rows;
+  const related = await Question.findAll({
+    attributes: ["id", "title"], where: { id: { [Op.in]: ids } }, raw: true,
+  });
+  const titles = new Map(related.map((row) => [row.id, row]));
+  return rows.map((row) => {
+    const followUps = (row.followUpIds ?? []).map((id) => titles.get(id)).filter(Boolean);
+    return { ...row.toJSON(), followUps, followUpIds: followUps.map(({ id }) => id) };
+  });
+}
+
+function questionFilters({ categoryId, difficulty, keyword, searchScope, practice }) {
   const where = {};
   if (categoryId) where.categoryId = categoryId;
   if (difficulty) where.difficulty = difficulty;
+  if (practice === "1") {
+    where[Op.and] = [{
+      [Op.or]: [
+        { practice: { [Op.ne]: null } },
+        { title: { [Op.like]: "%手写%" } },
+      ],
+    }];
+  }
   if (!keyword) return where;
 
   const matchesKeyword = { [Op.like]: `%${keyword}%` };
@@ -185,7 +225,7 @@ router.get("/", async (req, res) => {
   });
 
   res.json({
-    questions: questions.rows,
+    questions: await withFollowUps(questions.rows),
     total: questions.count,
     page,
     // limit 保证 ≥1，所以这里不可能是 Infinity / null
@@ -203,6 +243,25 @@ router.get("/sequence", async (req, res) => {
   res.json({ ids: questions.map(({ id }) => id) });
 });
 
+// 直接从原始链接聚合，无需为旧题回填面经，也不会计入已解除关联的题目。
+router.get("/interviews", async (_req, res) => {
+  const rows = await Question.findAll({
+    attributes: ["id", "title", "sourceUrls"],
+    where: { sourceUrls: { [Op.ne]: null } },
+    order: [["id", "ASC"]],
+    raw: true,
+  });
+  const metadata = await InterviewSource.findAll({ raw: true });
+  res.json(groupInterviews(rows, metadata));
+});
+
+router.put("/interviews", authMiddleware, adminOnly, async (req, res) => {
+  const data = parseSource(req.body);
+  if (!data) return res.status(400).json({ error: "面经链接、面试信息或题目顺序无效" });
+  await InterviewSource.upsert(data);
+  res.json({ success: true });
+});
+
 // 获取单个题目详情
 router.get("/:id", async (req, res) => {
   const question = await Question.findByPk(req.params.id, {
@@ -211,6 +270,7 @@ router.get("/:id", async (req, res) => {
   if (!question) {
     return res.status(404).json({ error: "题目不存在" });
   }
+  const [detail] = await withFollowUps([question]);
   if (req.query.includeNeighbors === "1") {
     const { id, createdAt } = question;
     const findNeighbor = (comparison, order) =>
@@ -229,12 +289,12 @@ router.get("/:id", async (req, res) => {
       findNeighbor(Op.lt, newestFirst),
     ]);
     return res.json({
-      ...question.toJSON(),
+      ...(detail === question ? question.toJSON() : detail),
       previousQuestionId: previous?.id ?? null,
       nextQuestionId: next?.id ?? null,
     });
   }
-  res.json(question);
+  res.json(detail);
 });
 
 // 随机抽题
@@ -293,6 +353,8 @@ router.post("/", authMiddleware, adminOnly, async (req, res) => {
     return res.status(400).json({ error: "分类不存在" });
   }
 
+  const trainingError = await validateTraining(data);
+  if (trainingError) return res.status(400).json({ error: trainingError });
   const question = await Question.create(data);
   res.status(201).json(question);
 });
@@ -323,6 +385,8 @@ router.put("/:id", authMiddleware, adminOnly, async (req, res) => {
       return res.status(400).json({ error: "分类不存在" });
     }
   }
+  const trainingError = await validateTraining(data, question.id);
+  if (trainingError) return res.status(400).json({ error: trainingError });
   await question.update(data);
   res.json(question);
 });
