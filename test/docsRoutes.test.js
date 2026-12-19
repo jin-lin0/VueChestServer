@@ -3,11 +3,13 @@ const assert = require("node:assert/strict");
 const { once } = require("node:events");
 const express = require("express");
 const jwt = require("jsonwebtoken");
-const { Document, SuperAdminDocument } = require("../models/document");
+const DocumentCollection = require("../models/documentCollection");
+const { Document } = require("../models/document");
 const DocumentFolder = require("../models/documentFolder");
 const User = require("../models/user");
 const UserSession = require("../models/userSession");
 const docs = require("../routes/docs");
+const sequelize = require("../config/database");
 
 test("document endpoints enforce visibility and persist admin Markdown edits", async (t) => {
   const secret = "docs-route-test-secret";
@@ -19,14 +21,28 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
   });
 
   const folders = [
-    { id: "help-root", title: "帮助文档", collection: "help", parentId: null },
-    { id: "kb-group", title: "内部文档", collection: "kb", parentId: "kb-root" },
+    { id: "help-root", title: "帮助文档", collection: "help", parentId: null, sortOrder: 0, version: 0 },
+    { id: "kb-root", title: "知识库", collection: "kb", parentId: null, version: 0 },
+    { id: "kb-group", title: "内部文档", collection: "kb", parentId: "kb-root", version: 0 },
   ];
-  const rows = [
-    { id: "intro", title: "简介", folderId: "help-root", markdown: "# 简介", version: 0 },
-    { id: "internal", title: "内部", folderId: "kb-group", markdown: "# 内部正文", version: 0 },
-  ];
-  const select = (row, fields) => Object.fromEntries(fields.map((key) => [key, row[key]]));
+  const levels = ["public", "user", "admin", "super_admin"];
+  function record(values) {
+    return { version: 0, ...values, async update(changes) {
+      Object.assign(this, changes);
+      this.version++;
+      return this;
+    } };
+  }
+  const help = record({ id: "help", name: "帮助中心", visibility: "public" });
+  const kb = record({ id: "kb", name: "知识库", visibility: "admin" });
+  const entries = [help, kb];
+  const rows = levels.map((visibility, index) => record({
+    id: "doc-" + index, title: "文档" + index, markdown: "正文" + index, folderId: "help-root", visibility,
+  }));
+  rows.push(record({
+    id: "notes", title: "受限笔记", folderId: "kb-group", markdown: "私有正文", visibility: "super_admin",
+  }));
+  const byOrder = (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
   const inCollection = (row, collection) => folders.some(
     (folder) => folder.id === row.folderId && folder.collection === collection,
   );
@@ -35,41 +51,77 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
   t.mock.method(UserSession, "findOne", async () => ({
     expiresAt: new Date(Date.now() + 60_000), lastActiveAt: new Date(),
   }));
-  t.mock.method(DocumentFolder, "findAll", async ({ where, attributes }) => folders
+  t.mock.method(DocumentFolder, "findAll", async ({ where }) => folders
     .filter((folder) => folder.collection === where.collection)
-    .map((folder) => select(folder, attributes)));
+    .sort(byOrder));
   t.mock.method(DocumentFolder, "findOne", async ({ where }) => folders.find(
     (folder) => folder.id === where.id && folder.collection === where.collection,
   ));
-  const restricted = [
-    { id: "notes", title: "受限笔记", folderId: "kb-group", markdown: "# 私有正文", version: 0 },
-  ];
-  function mockDocuments(model, records) {
-    t.mock.method(model, "findAll", async ({ attributes, include }) => records
-      .filter((row) => inCollection(row, include[0].where.collection))
-      .map((row) => select(row, attributes)));
-    t.mock.method(model, "findByPk", async (id, { attributes, include }) => {
-      const row = records.find((item) => item.id === id && inCollection(item, include[0].where.collection));
-      if (!row) return null;
-      if (attributes) return select(row, attributes);
-      return Object.assign(row, {
-        async update(values) { Object.assign(row, values, { version: row.version + 1 }); },
-      });
-    });
-    t.mock.method(model, "create", async (values) => {
-      const row = { ...values, version: 0 };
-      records.push(row);
-      return row;
-    });
-    t.mock.method(model, "destroy", async ({ where }) => {
-      const index = records.findIndex((row) => Object.entries(where).every(([key, value]) => row[key] === value));
-      if (index < 0) return 0;
-      records.splice(index, 1);
-      return 1;
-    });
+  t.mock.method(sequelize, "transaction", async (run) => run({ LOCK: { SHARE: "SHARE", UPDATE:"UPDATE" } }));
+  t.mock.method(DocumentCollection, "findAll", async ({ where }) => entries.filter(
+    (entry) => where.visibility.includes(entry.visibility),
+  ));
+  t.mock.method(DocumentCollection, "findOne", async ({ where }) => entries.find(
+    (entry) => where.id === entry.id && where.visibility.includes(entry.visibility),
+  ));
+  t.mock.method(DocumentCollection, "create", async (values, { transaction }) => {
+    assert.ok(transaction);
+    if (entries.some((entry) => entry.name === values.name)) {
+      throw new (require("sequelize").UniqueConstraintError)({});
+    }
+    const entry = record(values);
+    entry.destroy = async ({ transaction }) => {
+      assert.ok(transaction);
+      assert.equal(folders.some((folder) => folder.collection === entry.id), false);
+      entries.splice(entries.indexOf(entry), 1);
+    };
+    entries.push(entry);
+    return entry;
+  });
+  t.mock.method(DocumentFolder, "create", async (values, { transaction }) => {
+    assert.ok(transaction);
+    if (values.id.startsWith("folder-")) {
+      assert.equal(transaction, DocumentCollection.create.mock.calls.at(-1).arguments[1].transaction);
+    }
+    const folder = record(values);
+    folder.destroy = async ({ transaction }) => {
+      assert.ok(transaction);
+      folders.splice(folders.indexOf(folder), 1);
+    };
+    folders.push(folder);
+    return folder;
+  });
+  t.mock.method(DocumentFolder, "destroy", async ({ where, transaction }) => {
+    assert.ok(transaction);
+    for (let i = folders.length - 1; i >= 0; i--) {
+      if (folders[i].collection === where.collection &&
+          (folders[i].parentId === null) === (where.parentId === null)) folders.splice(i, 1);
+    }
+  });
+  function matching({ where, include }) {
+    return rows.filter((row) => inCollection(row, include[0].where.collection)
+      && (!where || (where.visibility.includes(row.visibility) && (!where.id || row.id === where.id))));
   }
-  mockDocuments(Document, rows);
-  mockDocuments(SuperAdminDocument, restricted);
+  t.mock.method(Document, "findAll", async (query) => query.group
+    ? rows.filter((row) => query.where.folderId.includes(row.folderId))
+    : matching(query).sort(byOrder));
+  t.mock.method(Document, "max", async (field, { where, transaction }) => {
+    assert.ok(transaction);
+    return Math.max(-1, ...rows.filter((row) => row.folderId === where.folderId).map((row) => row[field] ?? 0));
+  });
+  t.mock.method(Document, "findOne", async (query) => matching(query)[0]);
+  t.mock.method(Document, "create", async (values, { transaction }) => {
+    assert.ok(transaction);
+    const row = record(values);
+    rows.push(row);
+    return row;
+  });
+  t.mock.method(Document, "destroy", async ({ where }) => {
+    const index = rows.findIndex((row) => Object.entries(where).every(([key, value]) => row[key] === value));
+    if (index < 0) return 0;
+    rows.splice(index, 1);
+    return 1;
+  });
 
   const app = express();
   app.use(express.json());
@@ -86,85 +138,257 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
     });
   }
 
-  const help = await (await request("/help")).json();
-  assert.deepEqual(help.data.documents.map(({ id }) => id), ["intro"]);
-  assert.equal("markdown" in help.data.documents[0], false);
-  assert.equal((await request("/help/internal")).status, 404);
-  assert.equal((await request("/kb")).status, 401);
-  assert.equal((await request("/kb/internal", { userId: 2 })).status, 403);
-  const privateResponse = await request("/kb/internal", { userId: 1 });
-  assert.equal(privateResponse.headers.get("cache-control"), "no-store");
-  assert.equal((await privateResponse.json()).data.markdown, "# 内部正文");
-
-  await t.test("only super admins can discover and read restricted knowledge documents", async () => {
-    const catalog = await request("/kb", { userId: 1 });
-    assert.equal(catalog.headers.get("cache-control"), "no-store");
-    assert.deepEqual((await catalog.json()).data.documents.map(({ id }) => id), ["internal"]);
-    assert.equal((await request("/kb/notes")).status, 401);
-    assert.equal((await request("/kb/notes", { userId: 2 })).status, 403);
-    assert.equal((await request("/kb/notes", { userId: 1 })).status, 404);
+  const actors = [undefined, 2, 1, 3];
+  await t.test("entry discovery, catalog, direct links and write choices follow both levels", async () => {
+    for (const [floor, level] of levels.entries()) {
+      help.visibility = level;
+      for (const [rank, userId] of actors.entries()) {
+        const directory = await request("/", { userId });
+        assert.equal(directory.headers.get("cache-control"), "no-store");
+        const { data } = await directory.json();
+        const choices = rank >= 2 ? levels.slice(0, rank + 1) : [];
+        assert.deepEqual(data.choices, choices);
+        assert.deepEqual(data.levels, levels.slice(0, rank + 1));
+        assert.equal(data.collections.some(({ id }) => id === "help"), rank >= floor);
+        assert.equal(data.collections.some(({ id }) => id === "kb"), rank >= 2);
+        const catalog = await request("/help", { userId });
+        assert.equal(catalog.status, rank >= floor ? 200 : 404);
+        if (catalog.ok) {
+          const result = (await catalog.json()).data;
+          assert.deepEqual(result.choices, choices.slice(floor));
+          assert.deepEqual(result.documents.map(({ id }) => id), rows.slice(0, rank + 1).map(({ id }) => id));
+          assert.ok(result.documents.every((doc) => !("markdown" in doc)));
+        }
+        for (const [index] of levels.entries()) {
+          const response = await request("/help/doc-" + index, { userId });
+          const required = Math.max(floor, index);
+          assert.equal(response.status, rank >= required ? 200 : 404);
+          const body = await response.json();
+          if (response.ok) {
+            assert.equal(body.data.markdown, "正文" + index);
+            assert.equal(body.data.visibility, levels[required]);
+          } else assert.equal(body.data, undefined);
+        }
+      }
+    }
+    help.visibility = "public";
+    assert.equal((await request("/kb/doc-0", { userId: 3 })).status, 404);
     assert.equal((await request("/help/notes", { userId: 3 })).status, 404);
-    assert.equal(SuperAdminDocument.findAll.mock.callCount(), 0);
-    assert.equal(SuperAdminDocument.findByPk.mock.callCount(), 0);
-    const list = (await (await request("/kb", { userId: 3 })).json()).data.documents;
-    assert.deepEqual(list.map(({ id }) => id), ["internal", "notes"]);
-    assert.equal("markdown" in list[1], false);
-    const detail = await request("/kb/notes", { userId: 3 });
-    assert.equal(detail.headers.get("cache-control"), "no-store");
-    assert.equal((await detail.json()).data.markdown, "# 私有正文");
-  });
-
-  await t.test("restricted edits and deletes respect access, collection and optimistic locking", async () => {
-    const path = "/admin/kb/notes";
-    const body = { folderId: "kb-group", title: "笔记", markdown: "# 修改", version: 0 };
-    const edit = { method: "PUT", body };
-    assert.equal((await request(path, { ...edit, userId: 1 })).status, 404);
-    assert.equal((await request("/admin/help/notes", {
-      method: "PUT", userId: 3, body: { ...body, folderId: "help-root" },
-    })).status, 404);
-    assert.equal(restricted[0].version, 0);
-    const updated = await request(path, { ...edit, userId: 3 });
-    assert.equal(updated.status, 200);
-    assert.equal(updated.headers.get("cache-control"), "no-store");
-    assert.equal(restricted[0].markdown, body.markdown);
-    assert.equal((await request(path, { ...edit, userId: 3 })).status, 409);
     assert.equal((await request("/kb/notes", { userId: 1 })).status, 404);
-    const remove = { method: "DELETE", body: { version: 1 } };
-    assert.equal((await request(path, { ...remove, userId: 1 })).status, 403);
-    assert.equal((await request(path, { ...remove, userId: 3, body: { version: 0 } })).status, 409);
-    assert.equal((await request(path, { ...remove, userId: 3 })).status, 200);
-    assert.equal(restricted.length, 0);
-    assert.equal(rows.length, 2);
+    assert.equal((await request("/kb/notes", { userId: 3 })).status, 200);
   });
 
-  const update = { folderId: "help-root", title: "新标题", markdown: "## 更新 👋\n\n", version: 0 };
-  assert.equal((await request("/admin/help/intro", { method: "PUT", userId: 2, body: update })).status, 403);
-  assert.equal((await request("/admin/help/internal", { method: "PUT", userId: 1, body: update })).status, 404);
-  const saved = await request("/admin/help/intro", { method: "PUT", userId: 1, body: update });
-  assert.equal(saved.status, 200);
-  assert.equal((await saved.json()).data.version, 1);
-  assert.equal((await (await request("/help")).json()).data.documents[0].version, 1);
-  const conflict = await request("/admin/help/intro", { method: "PUT", userId: 1, body: update });
-  assert.equal(conflict.status, 409);
-  assert.equal((await (await request("/help/intro")).json()).data.markdown, update.markdown);
-
-  const newDoc = { folderId: "kb-group", title: "更多", markdown: "# 更多" };
-  assert.equal((await request("/admin/help", { method: "POST", userId: 1, body: newDoc })).status, 400);
-  const created = await request("/admin/help", {
-    method: "POST", userId: 1, body: { ...newDoc, folderId: "help-root" },
+  const values = { title: "新文档", folderId: "help-root", markdown: "# 文档", entryVersion: 0 };
+  const write = (path, userId, body, method = "PUT") => request("/admin/" + path, { method, userId, body });
+  await t.test("folder changes enforce scope, two levels, versions and emptiness", async () => {
+    const input = { title: "目录", parentId: null, entryVersion: 0 };
+    const create = (changes, userId = 1) => write("folders/help", userId, { ...input, ...changes }, "POST");
+    assert.equal((await create({}, 2)).status, 403);
+    for (const invalid of [{ title: "  " }, { parentId: "kb-root" }]) {
+      assert.equal((await create(invalid)).status, 400);
+    }
+    assert.equal((await create({ entryVersion: 1 })).status, 409);
+    const root = await create({});
+    assert.equal(root.status, 201);
+    const { id } = (await root.json()).data;
+    assert.equal((await create({})).status, 409);
+    const child = (await (await create({ parentId: id })).json()).data;
+    assert.equal((await create({ parentId: child.id })).status, 400);
+    const remove = (folder, version = 0) => write("folders/" + folder, 1, { version, entryVersion: 0 }, "DELETE");
+    assert.equal((await remove("kb/" + id)).status, 404);
+    assert.equal((await remove("help/" + id)).status, 409);
+    const move = (folder, parentId) => write("folders/help/" + folder, 1, {
+      ...input, title: "调整", sortOrder: 5, parentId, version: 0,
+    });
+    assert.equal((await move(id, "help-root")).status, 400);
+    assert.equal((await move(child.id, child.id)).status, 400);
+    const moved = (await (await move(child.id, "help-root")).json()).data;
+    assert.equal(moved.title, "调整");
+    assert.equal(moved.sortOrder, 0);
+    assert.equal(moved.parentId, "help-root");
+    assert.equal((await move(child.id, null)).status, 409);
+    assert.equal((await remove("help/" + child.id)).status, 409);
+    assert.equal((await remove("help/" + child.id, moved.version)).status, 200);
+    assert.equal((await remove("help/" + id)).status, 200);
+    const hidden = (await (await request("/kb", { userId: 1 })).json()).data;
+    assert.deepEqual(hidden.documents, []);
+    assert.ok(hidden.folders.every((folder) => folder.canDelete === false));
+    assert.equal((await remove("kb/kb-group")).status, 409);
+    assert.equal((await write("folders/kb/kb-group", 1, { ...input, version: 0 })).status, 400);
+    kb.visibility = "super_admin";
+    assert.equal((await write("folders/kb", 1, input, "POST")).status, 404);
+    kb.visibility = "admin";
   });
-  assert.equal(created.status, 201);
-  const { data: createdDoc } = await created.json();
-  assert.match(createdDoc.id, /^[a-f0-9-]{36}$/);
-  assert.equal((await request(`/help/${createdDoc.id}`)).status, 200);
+  await t.test("dragging reorders visible siblings and moves documents without changing content or access", async (t) => {
+    const addedFolders = [
+      record({ id: "one", collection: "help", title: "一", parentId: null, sortOrder: 1 }),
+      record({ id: "two", collection: "help", title: "二", parentId: null, sortOrder: 2 }),
+      record({ id: "sub", collection: "help", title: "子", parentId: "two", sortOrder: 0 }),
+    ];
+    const addedDocs = ["a", "hidden", "b", "c"].map((id, i) => record({
+      id, folderId: i === 3 ? "two" : "one", title: id, markdown: "# " + id,
+      visibility: i === 1 ? "super_admin" : "user", sortOrder: [0, 1, 2, 0][i],
+    }));
+    folders.push(...addedFolders);
+    rows.push(...addedDocs);
+    t.after(() => {
+      folders.splice(-addedFolders.length);
+      rows.splice(-addedDocs.length);
+    });
+    const move = (changes, role = 1, collection = "help") => write("order/" + collection, role, {
+      kind: "document", id: "b", version: 0, targetId: "a", targetVersion: 0,
+      position: "before", entryVersion: 0, ...changes,
+    });
+    assert.equal((await move({}, 2)).status, 403);
+    assert.equal((await move({ position: "replace" })).status, 400);
+    assert.equal((await move({ kind: "folder", position: "inside" })).status, 400);
+    assert.equal((await move({ entryVersion: 1 })).status, 409);
+    assert.equal((await move({ targetVersion: 1 })).status, 409);
+    assert.equal((await move({ id: "hidden" })).status, 404);
+    assert.equal((await move({ targetId: "hidden" })).status, 404);
+    assert.equal((await move({ targetId: "kb-group", position: "inside" })).status, 404);
+    assert.equal((await move({ id: "notes", position: "inside", targetId: "kb-root" }, 3, "kb")).status, 400);
+    assert.equal((await move({ kind: "folder", id: "two", targetId: "sub" })).status, 400);
+    const sorted = await move({ kind: "folder", id: "two", targetId: "one" });
+    assert.equal(sorted.status, 200);
+    const data = (await sorted.json()).data;
+    assert.deepEqual(data.folders.filter((f) => !f.parentId).map((f) => f.id), ["help-root", "two", "one"]);
+    assert.ok(data.documents.every((d) => d.id !== "hidden" && !("markdown" in d)));
+    const docsIn = (catalog, folder) => catalog.documents.filter((d) => d.folderId === folder).map((d) => d.id);
+    const reordered = (await (await move({})).json()).data;
+    assert.deepEqual(docsIn(reordered, "one"), ["b", "a"]);
+    assert.equal(addedDocs[1].version, 0);
+    assert.equal(addedDocs[1].sortOrder, 1);
+    assert.equal((await move({})).status, 409);
+    const across = await move({ version: 1, targetId: "c", position: "after" });
+    assert.deepEqual(docsIn((await across.json()).data, "two"), ["c", "b"]);
+    const into = await move({ version: 2, targetId: "sub", position: "inside" });
+    assert.deepEqual(docsIn((await into.json()).data, "sub"), ["b"]);
+    assert.equal(addedDocs[2].visibility, "user");
+    assert.equal(addedDocs[2].markdown, "# b");
+  });
 
-  const deletion = { method: "DELETE", body: { version: createdDoc.version } };
-  const deletionPath = `/admin/help/${createdDoc.id}`;
-  assert.equal((await request(deletionPath, deletion)).status, 401);
-  assert.equal((await request(deletionPath, { ...deletion, userId: 1 })).status, 403);
-  assert.equal((await request(deletionPath, { ...deletion, userId: 2 })).status, 403);
-  assert.equal((await request(`/admin/kb/${createdDoc.id}`, { ...deletion, userId: 3 })).status, 404);
-  assert.equal((await request(deletionPath, { ...deletion, userId: 3, body: { version: 5 } })).status, 409);
-  assert.equal((await request(deletionPath, { ...deletion, userId: 3 })).status, 200);
-  assert.equal((await request(`/help/${createdDoc.id}`)).status, 404);
+  await t.test("admin edits have an upper bound and cannot reclassify hidden documents", async () => {
+    for (const [rank, userId] of actors.entries()) {
+      for (const [index, visibility] of levels.entries()) {
+        const response = await write("help", userId, { ...values, visibility }, "POST");
+        const expected = !userId ? 401 : rank < 2 || index > rank ? 403 : 201;
+        assert.equal(response.status, expected);
+        if (response.ok) assert.equal((await response.json()).data.visibility, visibility);
+      }
+    }
+    const edit = { ...values, version: 0, visibility: "admin" };
+    assert.equal((await write("help/doc-3", 1, edit)).status, 404);
+    assert.equal((await write("help/doc-0", 1, { ...edit, visibility: "super_admin" })).status, 403);
+    assert.equal((await write("help/doc-0", 1, { ...edit, visibility: "guest" })).status, 400);
+    assert.equal((await write("help/doc-0", 1, { ...edit, superAdminOnly: true })).status, 400);
+    assert.equal((await write("help/doc-0", 1, { ...edit, folderId: "kb-group" })).status, 400);
+    assert.equal((await write("help/doc-1", 1, edit)).status, 200);
+    assert.equal((await write("help/doc-1", 1, edit)).status, 409);
+    assert.equal((await write("help/doc-1", 3, { ...edit, version: 1, visibility: "super_admin" })).status, 200);
+    assert.equal((await request("/help/doc-1", { userId: 1 })).status, 404);
+    assert.equal((await write("help/doc-1", 3, { ...edit, version: 2, visibility: "user" })).status, 200);
+    assert.equal((await request("/help/doc-1", { userId: 2 })).status, 200);
+  });
+
+  await t.test("entry revisions prevent stale saves and preserve stricter overrides", async () => {
+    const change = (userId, visibility, version = 0) => write("entries/help", userId, { name:help.name, visibility, version });
+    assert.equal((await change(2, "user")).status, 403);
+    assert.equal((await change(1, "guest")).status, 400);
+    assert.equal((await change(1, "super_admin")).status, 403);
+    assert.equal((await change(1, "admin")).status, 200);
+    assert.equal((await change(1, "user")).status, 409);
+    assert.equal((await write("help", 1, values, "POST")).status, 409);
+    const current = { ...values, entryVersion: 1 };
+    assert.equal((await write("help", 3, { ...current, visibility: "user" }, "POST")).status, 400);
+    const created = await write("help", 1, current, "POST");
+    assert.equal((await created.json()).data.visibility, "admin");
+    const saved = await write("help/doc-0", 1, { ...current, version: 0 });
+    assert.equal((await saved.json()).data.visibility, "admin");
+    assert.equal(rows[0].visibility, "public");
+    assert.equal((await change(3, "super_admin", 1)).status, 200);
+    assert.equal((await change(1, "public", 2)).status, 404);
+    assert.equal((await write("help", 1, { ...values, entryVersion: 2 }, "POST")).status, 404);
+    assert.equal((await change(3, "public", 2)).status, 200);
+    assert.equal((await request("/help/doc-0")).status, 200);
+    assert.equal((await request("/help/doc-3", { userId: 1 })).status, 404);
+  });
+
+  await t.test("dynamic entries keep stable IDs and enforce both floors", async () => {
+    const create = (actor, name, visibility) => write("entries", actor, { id:"help", name, visibility }, "POST");
+    assert.equal((await create(2, "个人", "public")).status, 403);
+    assert.equal((await create(1, "私密", "super_admin")).status, 403);
+    for (const name of [" ", "a".repeat(41), "two\nlines", null]) {
+      assert.equal((await create(1, name, "user")).status, 400);
+    }
+    assert.equal((await create(1, "帮助中心", "admin")).status, 409);
+    const response = await create(1, " 新入口 ", "user");
+    assert.equal(response.status, 201);
+    const { data: entry } = await response.json();
+    const { id } = entry;
+    assert.match(id, /^s-[a-f0-9]{14}$/);
+    assert.equal(entry.name, "新入口");
+    assert.equal((await request("/" + id)).status, 404);
+    const catalog = (await (await request("/" + id, { userId: 1 })).json()).data;
+    assert.deepEqual(catalog.choices, ["user", "admin"]);
+    assert.equal(catalog.folders.length, 1);
+    const doc = { ...values, folderId:catalog.folders[0].id, visibility:"user" };
+    assert.equal((await write(id, 1, { ...doc, visibility:"public" }, "POST")).status, 400);
+    const created = (await (await write(id, 1, doc, "POST")).json()).data;
+    const link = "/" + id + "/" + created.id;
+    assert.equal((await request(link, { userId: 2 })).status, 200);
+    const edit = (actor, version, visibility) =>
+      write("entries/" + id, actor, { id:"kb", name:"更名", version, visibility });
+    assert.equal((await edit(1, 0, "admin")).status, 200);
+    assert.equal((await edit(1, 0, "public")).status, 409);
+    assert.equal((await request(link, { userId: 2 })).status, 404);
+    assert.equal((await write(id, 1, doc, "POST")).status, 409);
+    assert.equal((await edit(3, 1, "super_admin")).status, 200);
+    assert.equal((await edit(1, 2, "public")).status, 404);
+    assert.equal((await request(link, { userId: 1 })).status, 404);
+    assert.equal((await edit(3, 2, "public")).status, 200);
+    assert.equal((await request(link)).status, 404);
+    assert.equal((await request(link, { userId: 2 })).status, 200);
+    const result = (await (await request("/" + id, { userId: 2 })).json()).data;
+    assert.equal(result.entry.name, "更名");
+    assert.equal(result.documents[0].visibility, "user");
+    assert.equal(result.folders[0].id, doc.folderId);
+  });
+
+  await t.test("entry deletion checks the full directory, revision and current role", async () => {
+    const remove = (id, actor, version = 0) => write("entries/" + id, actor, { version }, "DELETE");
+    const kbCatalog = (await (await request("/kb", { userId: 1 })).json()).data;
+    assert.equal(kbCatalog.documents.length, 0);
+    assert.equal(kbCatalog.canDeleteEntry, false);
+    assert.equal((await remove("kb", 1)).status, 409);
+    assert.equal((await remove("kb", 3)).status, 409);
+    assert.equal((await request("/kb/notes", { userId: 3 })).status, 200);
+
+    const create = async (name, visibility) => (await (await write("entries", 3,
+      { name, visibility }, "POST")).json()).data.id;
+    const hidden = await create("超管空入口", "super_admin");
+    assert.equal((await remove(hidden, 1)).status, 404);
+    assert.equal((await remove(hidden, 3)).status, 200);
+    const id = await create("可删除", "user");
+    folders.push({ id: "sub-" + id, parentId: "folder-" + id, collection: id, title: "空子目录" });
+    const list = async (userId) => (await (await request("/" + id, { userId })).json()).data;
+    assert.equal((await list(2)).canDeleteEntry, false);
+    assert.equal((await list(1)).canDeleteEntry, true);
+    assert.equal((await remove(id, 2)).status, 403);
+    assert.equal((await remove(id, 1, 5)).status, 409);
+    assert.equal((await list(1)).folders.length, 2);
+    assert.equal((await remove(id, 1)).status, 200);
+    assert.equal((await request("/" + id, { userId: 3 })).status, 404);
+    assert.equal((await remove(id, 1)).status, 404);
+    assert.equal(folders.some((folder) => folder.collection === id), false);
+    assert.ok(folders.find((folder) => folder.id === "help-root"));
+  });
+
+  await t.test("only super administrators can delete the selected revision", async () => {
+    const remove = (userId, version) => write("kb/notes", userId, { version }, "DELETE");
+    assert.equal((await remove(1, 0)).status, 403);
+    assert.equal((await remove(3, 1)).status, 409);
+    assert.equal((await remove(3, 0)).status, 200);
+    assert.equal((await request("/kb/notes", { userId: 3 })).status, 404);
+  });
 });
