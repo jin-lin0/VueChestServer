@@ -1,7 +1,7 @@
 const express = require("express");
 const { randomUUID } = require("node:crypto");
 const { OptimisticLockError } = require("sequelize");
-const Document = require("../models/document");
+const { Document, SuperAdminDocument } = require("../models/document");
 const DocumentFolder = require("../models/documentFolder");
 const { authMiddleware } = require("../middleware/auth");
 const { adminOnly, superAdminOnly } = require("../middleware/superAdmin");
@@ -16,19 +16,36 @@ function inCollection(collection) {
   return { association: "folder", attributes: [], where: { collection }, required: true };
 }
 
-async function readCatalog(collection, res) {
-  const [folders, documents] = await Promise.all([
+function visibleModels(collection, user) {
+  return collection === "kb" && user?.role === "super_admin"
+    ? [Document, SuperAdminDocument]
+    : [Document];
+}
+
+async function findDocument(collection, req, attributes) {
+  for (const model of visibleModels(collection, req.user)) {
+    const document = await model.findByPk(req.params.id, {
+      attributes,
+      include: [inCollection(collection)],
+    });
+    if (document) return { document, model };
+  }
+  return {};
+}
+
+async function readCatalog(collection, req, res) {
+  const [folders, ...groups] = await Promise.all([
     DocumentFolder.findAll({ where: { collection }, attributes: FOLDER_FIELDS, order: catalogOrder }),
-    Document.findAll({ attributes: DOCUMENT_FIELDS, include: [inCollection(collection)], order: catalogOrder }),
+    ...visibleModels(collection, req.user).map((model) => model.findAll({
+      attributes: DOCUMENT_FIELDS, include: [inCollection(collection)], order: catalogOrder,
+    })),
   ]);
+  const documents = groups.flat().sort((a, b) => a.sortOrder - b.sortOrder);
   res.json({ data: { folders, documents } });
 }
 
 async function readDocument(collection, req, res) {
-  const document = await Document.findByPk(req.params.id, {
-    attributes: [...DOCUMENT_FIELDS, "markdown"],
-    include: [inCollection(collection)],
-  });
+  const { document } = await findDocument(collection, req, [...DOCUMENT_FIELDS, "markdown"]);
   if (!document) return res.status(404).json({ error: "文档不存在" });
   res.json({ data: document });
 }
@@ -65,7 +82,7 @@ async function saveDocument(req, res) {
       const document = await Document.create({ id: randomUUID(), ...values });
       return res.status(201).json({ data: document });
     }
-    const document = await Document.findByPk(id, { include: [inCollection(collection)] });
+    const { document } = await findDocument(collection, req);
     if (!document) return res.status(404).json({ error: "文档不存在" });
     if (document.version !== version) return documentConflict(res);
     await document.update(values);
@@ -85,32 +102,32 @@ async function deleteDocument(req, res) {
   if ((collection !== "help" && collection !== "kb") || id.length > 120 || !DOCUMENT_ID.test(id)) {
     return res.status(404).json({ error: "文档不存在" });
   }
-  const document = await Document.findByPk(id, {
-    attributes: ["id", "folderId", "version"],
-    include: [inCollection(collection)],
-  });
+  const { document, model } = await findDocument(collection, req, ["id", "folderId", "version"]);
   if (!document) return res.status(404).json({ error: "文档不存在" });
 
   const version = req.body?.version;
   if (version === document.version) {
-    const deleted = await Document.destroy({ where: { id: document.id, folderId: document.folderId, version } });
+    const deleted = await model.destroy({ where: { id: document.id, folderId: document.folderId, version } });
     if (deleted) return res.json({ message: "文档已删除" });
   }
   res.status(409).json({ error: "文档已被更新，请重新打开后再删除" });
 }
 
-router.get("/help", (req, res) => readCatalog("help", res));
+router.get("/help", (req, res) => readCatalog("help", req, res));
 router.get("/help/:id", (req, res) => readDocument("help", req, res));
 
-const knowledge = express.Router();
-knowledge.use((req, res, next) => {
+function noStore(req, res, next) {
   res.set("Cache-Control", "no-store");
   next();
-}, authMiddleware, adminOnly);
-knowledge.get("/", (req, res) => readCatalog("kb", res));
+}
+
+const knowledge = express.Router();
+knowledge.use(noStore, authMiddleware, adminOnly);
+knowledge.get("/", (req, res) => readCatalog("kb", req, res));
 knowledge.get("/:id", (req, res) => readDocument("kb", req, res));
 router.use("/kb", knowledge);
 
+router.use("/admin", noStore);
 router.post("/admin/:collection", authMiddleware, adminOnly, saveDocument);
 router.put("/admin/:collection/:id", authMiddleware, adminOnly, saveDocument);
 router.delete("/admin/:collection/:id", authMiddleware, superAdminOnly, deleteDocument);

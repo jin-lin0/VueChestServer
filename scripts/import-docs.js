@@ -1,7 +1,7 @@
 const { readFileSync } = require("node:fs");
 const sequelize = require("../config/database");
 const DocumentFolder = require("../models/documentFolder");
-const Document = require("../models/document");
+const { Document } = require("../models/document");
 
 async function insertMissing(model, rows, transaction) {
   const existing = await model.findAll({

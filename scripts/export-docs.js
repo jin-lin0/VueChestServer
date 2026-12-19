@@ -1,6 +1,6 @@
 const sequelize = require("../config/database");
 const DocumentFolder = require("../models/documentFolder");
-const Document = require("../models/document");
+const { Document } = require("../models/document");
 
 async function main() {
   const snapshot = await sequelize.transaction(async (transaction) => ({

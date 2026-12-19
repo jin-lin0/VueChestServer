@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { once } = require("node:events");
 const express = require("express");
 const jwt = require("jsonwebtoken");
-const Document = require("../models/document");
+const { Document, SuperAdminDocument } = require("../models/document");
 const DocumentFolder = require("../models/documentFolder");
 const User = require("../models/user");
 const UserSession = require("../models/userSession");
@@ -41,28 +41,35 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
   t.mock.method(DocumentFolder, "findOne", async ({ where }) => folders.find(
     (folder) => folder.id === where.id && folder.collection === where.collection,
   ));
-  t.mock.method(Document, "findAll", async ({ attributes, include }) => rows
-    .filter((row) => inCollection(row, include[0].where.collection))
-    .map((row) => select(row, attributes)));
-  t.mock.method(Document, "findByPk", async (id, { attributes, include }) => {
-    const row = rows.find((item) => item.id === id && inCollection(item, include[0].where.collection));
-    if (!row) return null;
-    if (attributes) return select(row, attributes);
-    return Object.assign(row, {
-      async update(values) { Object.assign(row, values, { version: row.version + 1 }); },
+  const restricted = [
+    { id: "notes", title: "受限笔记", folderId: "kb-group", markdown: "# 私有正文", version: 0 },
+  ];
+  function mockDocuments(model, records) {
+    t.mock.method(model, "findAll", async ({ attributes, include }) => records
+      .filter((row) => inCollection(row, include[0].where.collection))
+      .map((row) => select(row, attributes)));
+    t.mock.method(model, "findByPk", async (id, { attributes, include }) => {
+      const row = records.find((item) => item.id === id && inCollection(item, include[0].where.collection));
+      if (!row) return null;
+      if (attributes) return select(row, attributes);
+      return Object.assign(row, {
+        async update(values) { Object.assign(row, values, { version: row.version + 1 }); },
+      });
     });
-  });
-  t.mock.method(Document, "create", async (values) => {
-    const row = { ...values, version: 0 };
-    rows.push(row);
-    return row;
-  });
-  t.mock.method(Document, "destroy", async ({ where }) => {
-    const index = rows.findIndex((row) => Object.entries(where).every(([key, value]) => row[key] === value));
-    if (index < 0) return 0;
-    rows.splice(index, 1);
-    return 1;
-  });
+    t.mock.method(model, "create", async (values) => {
+      const row = { ...values, version: 0 };
+      records.push(row);
+      return row;
+    });
+    t.mock.method(model, "destroy", async ({ where }) => {
+      const index = records.findIndex((row) => Object.entries(where).every(([key, value]) => row[key] === value));
+      if (index < 0) return 0;
+      records.splice(index, 1);
+      return 1;
+    });
+  }
+  mockDocuments(Document, rows);
+  mockDocuments(SuperAdminDocument, restricted);
 
   const app = express();
   app.use(express.json());
@@ -88,6 +95,47 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
   const privateResponse = await request("/kb/internal", { userId: 1 });
   assert.equal(privateResponse.headers.get("cache-control"), "no-store");
   assert.equal((await privateResponse.json()).data.markdown, "# 内部正文");
+
+  await t.test("only super admins can discover and read restricted knowledge documents", async () => {
+    const catalog = await request("/kb", { userId: 1 });
+    assert.equal(catalog.headers.get("cache-control"), "no-store");
+    assert.deepEqual((await catalog.json()).data.documents.map(({ id }) => id), ["internal"]);
+    assert.equal((await request("/kb/notes")).status, 401);
+    assert.equal((await request("/kb/notes", { userId: 2 })).status, 403);
+    assert.equal((await request("/kb/notes", { userId: 1 })).status, 404);
+    assert.equal((await request("/help/notes", { userId: 3 })).status, 404);
+    assert.equal(SuperAdminDocument.findAll.mock.callCount(), 0);
+    assert.equal(SuperAdminDocument.findByPk.mock.callCount(), 0);
+    const list = (await (await request("/kb", { userId: 3 })).json()).data.documents;
+    assert.deepEqual(list.map(({ id }) => id), ["internal", "notes"]);
+    assert.equal("markdown" in list[1], false);
+    const detail = await request("/kb/notes", { userId: 3 });
+    assert.equal(detail.headers.get("cache-control"), "no-store");
+    assert.equal((await detail.json()).data.markdown, "# 私有正文");
+  });
+
+  await t.test("restricted edits and deletes respect access, collection and optimistic locking", async () => {
+    const path = "/admin/kb/notes";
+    const body = { folderId: "kb-group", title: "笔记", markdown: "# 修改", version: 0 };
+    const edit = { method: "PUT", body };
+    assert.equal((await request(path, { ...edit, userId: 1 })).status, 404);
+    assert.equal((await request("/admin/help/notes", {
+      method: "PUT", userId: 3, body: { ...body, folderId: "help-root" },
+    })).status, 404);
+    assert.equal(restricted[0].version, 0);
+    const updated = await request(path, { ...edit, userId: 3 });
+    assert.equal(updated.status, 200);
+    assert.equal(updated.headers.get("cache-control"), "no-store");
+    assert.equal(restricted[0].markdown, body.markdown);
+    assert.equal((await request(path, { ...edit, userId: 3 })).status, 409);
+    assert.equal((await request("/kb/notes", { userId: 1 })).status, 404);
+    const remove = { method: "DELETE", body: { version: 1 } };
+    assert.equal((await request(path, { ...remove, userId: 1 })).status, 403);
+    assert.equal((await request(path, { ...remove, userId: 3, body: { version: 0 } })).status, 409);
+    assert.equal((await request(path, { ...remove, userId: 3 })).status, 200);
+    assert.equal(restricted.length, 0);
+    assert.equal(rows.length, 2);
+  });
 
   const update = { folderId: "help-root", title: "新标题", markdown: "## 更新 👋\n\n", version: 0 };
   assert.equal((await request("/admin/help/intro", { method: "PUT", userId: 2, body: update })).status, 403);
