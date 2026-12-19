@@ -7,13 +7,16 @@ function validOrderCommand(body) {
     && [entryVersion, version, targetVersion].every((value) => Number.isSafeInteger(value) && value >= 0);
 }
 
-// 只在可见的同级条目之间交换排序值，保留不可见文档的位置和版本。
-// 旧数据可能有相同的排序值，遇到重复时为后续条目顺延。
 function orderedChanges(siblings, source, target, position) {
   const ordered = siblings.filter((row) => row !== source);
   const index = position === "inside" ? ordered.length
     : ordered.indexOf(target) + (position === "after" ? 1 : 0);
   ordered.splice(index, 0, source);
+  return assignRanks(siblings, ordered);
+}
+
+// 只交换可见条目的排序值，其他条目不参与写入。旧数据有重复值时向后顺延。
+function assignRanks(siblings, ordered) {
   if (ordered.every((row, i) => siblings[i] === row)) return [];
 
   let previous = -1;
@@ -62,4 +65,4 @@ async function changeOrder(collection, { folders, documents }, command, transact
   return {};
 }
 
-module.exports = { changeOrder, validOrderCommand };
+module.exports = { changeOrder, validOrderCommand, assignRanks };

@@ -29,8 +29,9 @@ async function main() {
   const { collections, folders, documents } = JSON.parse(readFileSync(snapshot === "-" ? 0 : snapshot, "utf8"));
   if (!Array.isArray(collections) || !Array.isArray(folders) || !Array.isArray(documents)) throw new Error("无效的文档快照");
   const entries = new Map(collections.map((entry) => [entry.id, entry]));
-  if (entries.size !== collections.length || collections.some(({ id, name, visibility }) =>
-    !isEntryId(id) || !isEntryName(name) || !isVisibility(visibility))) throw new Error("入口数据无效");
+  if (entries.size !== collections.length || collections.some(({ id, name, visibility, sortOrder }) =>
+    !isEntryId(id) || !isEntryName(name) || !isVisibility(visibility) ||
+    !Number.isInteger(sortOrder) || sortOrder < 0 || sortOrder > 4294967295)) throw new Error("入口数据无效");
   const foldersById = new Map(folders.map((folder) => [folder.id, folder]));
   const documentIds = new Set(documents.map(({ id }) => id));
   if (foldersById.size !== folders.length || documentIds.size !== documents.length) {

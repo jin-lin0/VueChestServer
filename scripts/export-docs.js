@@ -9,7 +9,9 @@ async function main() {
   const visibility = readableLevels({ role: "admin" });
   const snapshot = await sequelize.transaction(async (transaction) => {
     const options = { order: [["id", "ASC"]], raw: true, transaction };
-    const collections = await DocumentCollection.findAll({ ...options, where: { visibility } });
+    const collections = await DocumentCollection.findAll({
+      ...options, where: { visibility }, order: [["sortOrder", "ASC"], ["id", "ASC"]],
+    });
     const folders = await DocumentFolder.findAll({
       ...options, where: { collection: collections.map(({ id }) => id) },
     });

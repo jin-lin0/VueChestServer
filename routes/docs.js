@@ -14,13 +14,14 @@ const {
 const {
   canStoreDocuments, occupiedFolders, folderOptions, parseFolder, changeFolder,
 } = require("../services/documentFolders");
-const { changeOrder, validOrderCommand } = require("../services/documentOrder");
+const { changeOrder, validOrderCommand, assignRanks } = require("../services/documentOrder");
 
 const router = express.Router();
 const DOCUMENT_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const DOCUMENT_FIELDS = ["id", "folderId", "title", "sortOrder", "version", "visibility"];
 const FOLDER_FIELDS = ["id", "parentId", "title", "sortOrder", "version"];
 const catalogOrder = [["sortOrder", "ASC"], ["title", "ASC"], ["id", "ASC"]];
+const entryOrder = [["sortOrder", "ASC"], ["id", "ASC"]];
 
 function missing(res) {
   return res.status(404).json({ error: "文档不存在或无权访问" });
@@ -32,12 +33,44 @@ function validId(id) {
   return typeof id === "string" && id.length <= 120 && DOCUMENT_ID.test(id);
 }
 
-async function readEntries(req, res) {
-  const collections = await DocumentCollection.findAll({
-    where: { visibility: readableLevels(req.user) },
-    order: [["id", "ASC"]],
+function visibleEntries(user, transaction) {
+  return DocumentCollection.findAll({
+    where: { visibility: readableLevels(user) },
+    order: entryOrder, transaction, lock: transaction?.LOCK.UPDATE,
   });
+}
+
+async function readEntries(req, res) {
+  const collections = await visibleEntries(req.user);
   res.json({ data: { collections, levels: readableLevels(req.user), choices: writableLevels(req.user) } });
+}
+
+async function reorderEntries(req, res) {
+  const { previous, order } = req.body ?? {};
+  if (!Array.isArray(previous) || !Array.isArray(order) || previous.length < 2 ||
+      order.length !== previous.length || !previous.every(isEntryId) || !order.every(isEntryId) ||
+      new Set(order).size !== order.length) {
+    return res.status(400).json({ error: "入口顺序无效" });
+  }
+  const saved = await sequelize.transaction(async (transaction) => {
+    const entries = await visibleEntries(req.user, transaction);
+    if (entries.length !== previous.length || entries.some((entry, i) => entry.id !== previous[i])) {
+      return { conflict: true };
+    }
+    const byId = new Map(entries.map((entry) => [entry.id, entry]));
+    if (!order.every((id) => byId.has(id))) return null;
+    const changes = assignRanks(entries, order.map((id) => byId.get(id)));
+    for (const { row, sortOrder } of changes) {
+      if (row.sortOrder === sortOrder) continue;
+      // 顺序由上面的列表快照校验，单独改排序不使正在编辑的文档权限版本失效。
+      await DocumentCollection.update({ sortOrder }, { where: { id: row.id }, transaction });
+    }
+    const current = await visibleEntries(req.user, transaction);
+    return { order: current.map((entry) => entry.id) };
+  });
+  if (!saved) return missing(res);
+  if (saved.conflict) return res.status(409).json({ error: "入口列表已更新，请按最新顺序重试" });
+  res.json({ data: saved.order });
 }
 
 // 目录、正文和写入先校验入口，再将可见级别直接下推到文档查询。
@@ -159,7 +192,11 @@ async function readDocument(req, res) {
 async function createEntry(values) {
   return sequelize.transaction(async (transaction) => {
     const id = "s-" + randomBytes(7).toString("hex");
-    const entry = await DocumentCollection.create({ id, ...values }, { transaction });
+    const last = await DocumentCollection.findOne({
+      attributes: ["sortOrder"], order: [["sortOrder", "DESC"]], transaction, lock: transaction.LOCK.UPDATE,
+    });
+    const sortOrder = Math.min(4294967295, (last?.sortOrder ?? -1) + 1);
+    const entry = await DocumentCollection.create({ id, ...values, sortOrder }, { transaction });
     // 文档必须归属目录，新入口与首个可写目录一起创建。
     await DocumentFolder.create({
       id: "folder-" + id, collection: id, parentId: null, title: "默认目录", sortOrder: 0,
@@ -329,6 +366,7 @@ router.get("/", optionalAuth, readEntries);
 router.get("/:collection", optionalAuth, readCatalog);
 router.get("/:collection/:id", optionalAuth, readDocument);
 router.post("/admin/entries", authMiddleware, adminOnly, saveEntry);
+router.put("/admin/entries/order", authMiddleware, adminOnly, reorderEntries);
 router.put("/admin/entries/:collection", authMiddleware, adminOnly, saveEntry);
 router.delete("/admin/entries/:collection", authMiddleware, adminOnly, deleteEntry);
 router.post("/admin/folders/:collection", authMiddleware, adminOnly, manageFolder);

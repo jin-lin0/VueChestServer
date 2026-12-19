@@ -33,8 +33,8 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
       return this;
     } };
   }
-  const help = record({ id: "help", name: "帮助中心", visibility: "public" });
-  const kb = record({ id: "kb", name: "知识库", visibility: "admin" });
+  const help = record({ id: "help", name: "帮助中心", visibility: "public", sortOrder: 0 });
+  const kb = record({ id: "kb", name: "知识库", visibility: "admin", sortOrder: 1 });
   const entries = [help, kb];
   const rows = levels.map((visibility, index) => record({
     id: "doc-" + index, title: "文档" + index, markdown: "正文" + index, folderId: "help-root", visibility,
@@ -58,12 +58,20 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
     (folder) => folder.id === where.id && folder.collection === where.collection,
   ));
   t.mock.method(sequelize, "transaction", async (run) => run({ LOCK: { SHARE: "SHARE", UPDATE:"UPDATE" } }));
-  t.mock.method(DocumentCollection, "findAll", async ({ where }) => entries.filter(
-    (entry) => where.visibility.includes(entry.visibility),
-  ));
-  t.mock.method(DocumentCollection, "findOne", async ({ where }) => entries.find(
-    (entry) => where.id === entry.id && where.visibility.includes(entry.visibility),
-  ));
+  t.mock.method(DocumentCollection, "findAll", async ({ where, order }) => {
+    assert.deepEqual(order, [["sortOrder", "ASC"], ["id", "ASC"]]);
+    return entries.filter((entry) => where.visibility.includes(entry.visibility)).sort(byOrder);
+  });
+  t.mock.method(DocumentCollection, "findOne", async ({ where, order }) => {
+    if (order) return [...entries].sort(byOrder).at(-1);
+    return entries.find((entry) => entry.id === where.id && where.visibility.includes(entry.visibility));
+  });
+  t.mock.method(DocumentCollection, "update", async (changes, { where, transaction }) => {
+    assert.ok(transaction);
+    assert.deepEqual(Object.keys(changes), ["sortOrder"]);
+    Object.assign(entries.find(({ id }) => id === where.id), changes);
+    return [1];
+  });
   t.mock.method(DocumentCollection, "create", async (values, { transaction }) => {
     assert.ok(transaction);
     if (entries.some((entry) => entry.name === values.name)) {
@@ -180,6 +188,31 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
 
   const values = { title: "新文档", folderId: "help-root", markdown: "# 文档", entryVersion: 0 };
   const write = (path, userId, body, method = "PUT") => request("/admin/" + path, { method, userId, body });
+  await t.test("entry moves preserve hidden slots and reject stale or forged lists", async (t) => {
+    const hidden = record({ id: "s-11111111111111", visibility: "super_admin", sortOrder: 1 });
+    kb.sortOrder = 2;
+    entries.push(hidden);
+    t.after(() => {
+      entries.pop();
+      help.sortOrder = 0;
+      kb.sortOrder = 1;
+    });
+    const move = (userId, previous, order) => write("entries/order", userId, { previous, order });
+    const before = ["help", "kb"];
+    const after = ["kb", "help"];
+    assert.equal((await move(2, before, after)).status, 403);
+    assert.equal((await move(1, before, [hidden.id, "help"])).status, 404);
+    assert.equal((await move(1, before, ["help", "help"])).status, 400);
+    assert.equal((await move(1, before, ["kb"])).status, 400);
+    assert.deepEqual((await (await move(1, before, after)).json()).data, after);
+    assert.equal((await move(1, before, after)).status, 409);
+    const read = async (userId) => (await (await request("/", { userId })).json()).data.collections;
+    assert.deepEqual((await read(3)).map((entry) => entry.id), ["kb", hidden.id, "help"]);
+    assert.deepEqual((await read(1)).map((entry) => entry.id), after);
+    assert.deepEqual((await read()).map((entry) => entry.id), ["help"]);
+    assert.deepEqual([hidden.sortOrder, hidden.version, help.version, kb.version], [1, 0, 0, 0]);
+  });
+
   await t.test("folder changes enforce scope, two levels, versions and emptiness", async () => {
     const input = { title: "目录", parentId: null, entryVersion: 0 };
     const create = (changes, userId = 1) => write("folders/help", userId, { ...input, ...changes }, "POST");
@@ -328,6 +361,7 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
     const { id } = entry;
     assert.match(id, /^s-[a-f0-9]{14}$/);
     assert.equal(entry.name, "新入口");
+    assert.equal(entry.sortOrder, 2);
     assert.equal((await request("/" + id)).status, 404);
     const catalog = (await (await request("/" + id, { userId: 1 })).json()).data;
     assert.deepEqual(catalog.choices, ["user", "admin"]);
