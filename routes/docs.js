@@ -288,7 +288,7 @@ async function readDocument(req, res) {
   res.json({ data: present(document, access.entry, true) });
 }
 
-// 旧阅读链接按全局唯一的文档 ID 寻址，不向无权访问的读者透露新位置。
+// 阅读和编辑链接只携带文档 ID，定位时同时检查入口和文档权限。
 async function locateDocument(req, res) {
   const { id } = req.params;
   if (!validId(id)) return missing(res);
@@ -307,6 +307,20 @@ async function locateDocument(req, res) {
   });
   if (!row) return missing(res);
   res.json({ data: { collection: row.folder.collection } });
+}
+
+async function locateFolder(req, res) {
+  const { id } = req.params;
+  const notFound = () =>
+    res.status(404).json({ error: "目录不存在或无权访问" });
+  if (!validId(id)) return notFound();
+  const entries = await visibleEntries(req.user);
+  const folder = await DocumentFolder.findOne({
+    attributes: ["collection"],
+    where: { id, collection: entries.map((entry) => entry.id) },
+  });
+  if (!folder) return notFound();
+  res.json({ data: { collection: folder.collection } });
 }
 
 async function transfer(req, res) {
@@ -557,6 +571,12 @@ router.use((req, res, next) => {
 });
 router.get("/", optionalAuth, readEntries);
 router.get("/location/:id", optionalAuth, locateDocument);
+router.get(
+  "/admin/folders/:id/location",
+  authMiddleware,
+  adminOnly,
+  locateFolder,
+);
 router.get("/:collection", optionalAuth, readCatalog);
 router.get("/:collection/:id", optionalAuth, readDocument);
 router.post("/admin/entries", authMiddleware, adminOnly, saveEntry);

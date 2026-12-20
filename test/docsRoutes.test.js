@@ -111,7 +111,8 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
   t.mock.method(DocumentFolder, "findOne", async ({ where }) =>
     folders.find(
       (folder) =>
-        folder.id === where.id && folder.collection === where.collection,
+        folder.id === where.id &&
+        [where.collection].flat().includes(folder.collection),
     ),
   );
   t.mock.method(sequelize, "transaction", async (run) =>
@@ -272,6 +273,8 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
     });
   }
 
+  const locateFolder = (id, userId) =>
+    request(`/admin/folders/${id}/location`, { userId });
   const actors = [undefined, 2, 1, 3];
   await t.test(
     "entry discovery, catalog, direct links and write choices follow both levels",
@@ -292,6 +295,13 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
           assert.equal(
             data.collections.some(({ id }) => id === "kb"),
             rank >= 2,
+          );
+          const location = await locateFolder("help-root", userId);
+          const status = [401, 403, floor > 2 ? 404 : 200, 200][rank];
+          assert.equal(location.status, status);
+          assert.deepEqual(
+            (await location.json()).data,
+            status === 200 ? { collection: "help" } : undefined,
           );
           const catalog = await request("/help", { userId });
           assert.equal(catalog.status, rank >= floor ? 200 : 404);
@@ -317,6 +327,8 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
         }
       }
       help.visibility = "public";
+      assert.equal((await locateFolder("missing", 3)).status, 404);
+      assert.equal((await locateFolder("invalid_id", 3)).status, 404);
       assert.equal((await request("/kb/doc-0", { userId: 3 })).status, 404);
       assert.equal((await request("/help/notes", { userId: 3 })).status, 404);
       assert.equal((await request("/kb/notes", { userId: 1 })).status, 404);
@@ -463,6 +475,10 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
         changes: [{ visibility: "public", count: 1 }],
       });
       assert.equal(root.collection, "kb");
+      assert.equal(
+        (await (await locateFolder(leaf.id, 1)).json()).data.collection,
+        "kb",
+      );
       assert.equal((await request("/location/guide")).status, 404);
       inherited.version++;
       assert.equal((await move(3, { confirmExpansion: true })).status, 409);
@@ -480,6 +496,10 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
         [2, 1, "super_admin"],
       );
       assert.equal((await request("/kb/guide", { userId: 3 })).status, 404);
+      assert.equal(
+        (await (await locateFolder(leaf.id, 1)).json()).data.collection,
+        "help",
+      );
       assert.equal(
         (await (await request("/location/guide")).json()).data.collection,
         "help",
