@@ -94,10 +94,8 @@ router.post("/presign", authMiddleware, async (req, res) => {
           ? "file"
           : "app",
   );
-  // app 用稳定 key（apps/<userId>/<slug>.js）覆盖式更新，避免每次随机后缀在 R2 堆积；
-  // 头像/截图/应用附件仍加随机后缀，防止不同文件互相覆盖。
-  const suffix =
-    kind === "app" && name ? "" : `-${crypto.randomUUID().slice(0, 8)}`;
+  // 上传先于发布校验，同名重传或被拒绝的版本不能覆盖正在使用的包。
+  const suffix = `-${crypto.randomUUID().slice(0, 8)}`;
   let key;
   if (kind === "appfile") {
     // 应用附件按 <userId>/<appId> 分层，既保证归属校验，也便于按应用清理。

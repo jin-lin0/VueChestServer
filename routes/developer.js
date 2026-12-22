@@ -18,25 +18,18 @@ const { authMiddleware } = require("../middleware/auth");
 const router = express.Router();
 router.use(authMiddleware);
 
-function compareVersions(left, right) {
-  const parse = (value) => {
-    const [main, prerelease = ""] = String(value || "0").replace(/^v/i, "").split("-", 2);
-    return { parts: main.split(".").map((part) => parseInt(part, 10) || 0), prerelease };
-  };
-  const a = parse(left);
-  const b = parse(right);
-  const length = Math.max(a.parts.length, b.parts.length);
-  for (let index = 0; index < length; index += 1) {
-    const diff = (a.parts[index] || 0) - (b.parts[index] || 0);
-    if (diff) return diff > 0 ? 1 : -1;
-  }
-  if (!a.prerelease && b.prerelease) return 1;
-  if (a.prerelease && !b.prerelease) return -1;
-  return a.prerelease.localeCompare(b.prerelease, undefined, { numeric: true });
-}
+const {
+  compareVersions,
+  recordReview,
+  syncUnpublishedApp,
+} = require("../services/marketVersionService");
 
-async function findOwnedApp(appId, userId) {
-  const app = await MarketApp.findOne({ where: { id: appId, uploadedBy: userId } });
+async function findOwnedApp(appId, userId, transaction) {
+  const app = await MarketApp.findOne({
+    where: { id: appId, uploadedBy: userId },
+    transaction,
+    lock: !!transaction,
+  });
   if (!app) {
     const error = new Error("开发者应用不存在");
     error.status = 404;
@@ -307,62 +300,70 @@ router.put("/apps/:id/listing", async (req, res) => {
   res.json({ success: true, data: { id: app.id, isListed: app.isListed } });
 });
 
-router.post("/apps/:id/versions/:versionId/withdraw", async (req, res) => {
-  const app = await findOwnedApp(req.params.id, req.user.id);
-  const version = await MarketAppVersion.findOne({
-    where: {
-      id: req.params.versionId,
-      appId: app.id,
-      publishedBy: req.user.id,
-      reviewStatus: "pending",
-    },
+for (const action of ["withdraw", "resubmit"]) {
+  router.post(`/apps/:id/versions/:versionId/${action}`, async (req, res) => {
+    const withdraw = action === "withdraw";
+    const number = await MarketApp.sequelize.transaction(
+      async (transaction) => {
+        const app = await findOwnedApp(req.params.id, req.user.id, transaction);
+        const version = await MarketAppVersion.findOne({
+          where: {
+            id: req.params.versionId,
+            appId: app.id,
+            publishedBy: req.user.id,
+            reviewStatus: withdraw
+              ? "pending"
+              : { [Op.in]: ["rejected", "withdrawn"] },
+          },
+          transaction,
+          lock: true,
+        });
+        if (!version)
+          throw Object.assign(new Error("该版本状态已变更，请刷新"), {
+            status: 409,
+          });
+        if (
+          !withdraw &&
+          app.status === "approved" &&
+          compareVersions(version.version, app.version) <= 0
+        ) {
+          throw Object.assign(new Error("线上版本已经更高，请发布新的版本号"), {
+            status: 409,
+          });
+        }
+        await version.update(
+          withdraw
+            ? {
+                reviewStatus: "withdrawn",
+                reviewedBy: req.user.id,
+                reviewedAt: new Date(),
+              }
+            : {
+                reviewStatus: "pending",
+                reviewCategory: null,
+                reviewNote: null,
+                reviewedBy: null,
+                reviewedAt: null,
+                submissionCount: version.submissionCount + 1,
+              },
+          { transaction },
+        );
+        await recordReview(
+          version,
+          req.user.id,
+          withdraw ? "withdrawn" : "resubmitted",
+          {},
+          transaction,
+        );
+        await syncUnpublishedApp(app, transaction);
+        return version.version;
+      },
+    );
+    res.json({
+      success: true,
+      message: `v${number} 已${withdraw ? "撤回" : "重新提交审核"}`,
+    });
   });
-  if (!version) return res.status(404).json({ error: "待审核版本不存在" });
-  await version.update({
-    reviewStatus: "withdrawn",
-    reviewedBy: req.user.id,
-    reviewedAt: new Date(),
-  });
-  await MarketAppVersionReview.create({
-    appId: app.id,
-    versionId: version.id,
-    actorId: req.user.id,
-    action: "withdrawn",
-  });
-  if (app.status === "pending") await app.update({ status: "rejected" });
-  res.json({ success: true, message: `v${version.version} 已撤回` });
-});
-
-router.post("/apps/:id/versions/:versionId/resubmit", async (req, res) => {
-  const app = await findOwnedApp(req.params.id, req.user.id);
-  const version = await MarketAppVersion.findOne({
-    where: {
-      id: req.params.versionId,
-      appId: app.id,
-      publishedBy: req.user.id,
-      reviewStatus: { [Op.in]: ["rejected", "withdrawn"] },
-    },
-  });
-  if (!version) return res.status(404).json({ error: "可重新提交的版本不存在" });
-  if (app.status === "approved" && compareVersions(version.version, app.version) <= 0) {
-    return res.status(409).json({ error: "线上版本已经更高，请发布新的版本号" });
-  }
-  await version.update({
-    reviewStatus: "pending",
-    reviewCategory: null,
-    reviewNote: null,
-    reviewedBy: null,
-    reviewedAt: null,
-    submissionCount: Number(version.submissionCount || 1) + 1,
-  });
-  if (app.status === "rejected") await app.update({ status: "pending" });
-  await MarketAppVersionReview.create({
-    appId: app.id,
-    versionId: version.id,
-    actorId: req.user.id,
-    action: "resubmitted",
-  });
-  res.json({ success: true, message: `v${version.version} 已重新提交审核` });
-});
+}
 
 module.exports = router;

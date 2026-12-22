@@ -243,3 +243,15 @@ test("不带 ids 时仍是原来的分页路径（批量没有把列表改坏）
     },
   );
 });
+
+test("官方、上下架与排序筛选仅作用于后台应用列表", async () => {
+  await withMarketRouter({}, async ({ base, calls }) => {
+    const url = base + "/api/market/apps?official=false&listed=false&sort=downloads";
+    await fetch(url, { headers: { authorization: "Bearer admin" } });
+    assert.deepEqual(calls[0].where, { isOfficial: false, isListed: false, status: "approved" });
+    assert.deepEqual(calls[0].order, [["downloads", "DESC"], ["id", "DESC"]]);
+    await fetch(url);
+    assert.deepEqual(calls[1].where, { status: "approved", isListed: true });
+    assert.equal(calls[1].order[0][0], "createdAt");
+  });
+});

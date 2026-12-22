@@ -11,6 +11,7 @@ const {
   notifyReportResolved,
 } = require("../services/marketNotifications");
 
+const { toBoundedInt, MAX_PAGE } = require("../utils/queryParams");
 const router = express.Router();
 const REPORT_REASONS = new Set([
   "malware",
@@ -62,18 +63,30 @@ router.get("/admin/reports", authMiddleware, adminOnly, async (req, res) => {
   const where = ["open", "resolved", "dismissed"].includes(status)
     ? { status }
     : {};
-  const reports = await AppReport.findAll({
+  const page = toBoundedInt(req.query.page, { fallback: 1, max: MAX_PAGE });
+  const limit = toBoundedInt(req.query.limit, { fallback: 20, max: 50 });
+  const { rows: reports, count: total } = await AppReport.findAndCountAll({
     where,
-    order: [["createdAt", "DESC"]],
-    limit: 200,
+    order: [
+      ["createdAt", "DESC"],
+      ["id", "DESC"],
+    ],
+    limit,
+    offset: (page - 1) * limit,
   });
   const appIds = [...new Set(reports.map((report) => report.appId))];
-  const userIds = [...new Set(reports.map((report) => report.reporterId))];
+  const userIds = [
+    ...new Set(
+      reports
+        .flatMap((report) => [report.reporterId, report.reviewedBy])
+        .filter(Boolean),
+    ),
+  ];
   const [apps, users] = await Promise.all([
     appIds.length
       ? MarketApp.findAll({
           where: { id: { [Op.in]: appIds } },
-          attributes: ["id", "name", "icon", "version", "status"],
+          attributes: ["id", "name", "icon", "version", "status", "isListed"],
         })
       : [],
     userIds.length
@@ -87,11 +100,17 @@ router.get("/admin/reports", authMiddleware, adminOnly, async (req, res) => {
   const userMap = new Map(users.map((user) => [user.id, user.toJSON()]));
   res.json({
     success: true,
-    data: reports.map((report) => ({
-      ...report.toJSON(),
-      app: appMap.get(report.appId) || null,
-      reporter: userMap.get(report.reporterId) || null,
-    })),
+    data: {
+      page,
+      total,
+      totalPages: Math.ceil(total / limit),
+      items: reports.map((report) => ({
+        ...report.toJSON(),
+        app: appMap.get(report.appId) || null,
+        reporter: userMap.get(report.reporterId) || null,
+        reviewer: userMap.get(report.reviewedBy) || null,
+      })),
+    },
   });
 });
 
@@ -110,12 +129,17 @@ router.put(
     }
     const report = await AppReport.findByPk(req.params.id);
     if (!report) return res.status(404).json({ error: "举报不存在" });
-    await report.update({
-      status,
-      resolutionNote,
-      reviewedBy: req.user.id,
-      reviewedAt: new Date(),
-    });
+    const [count] = await AppReport.update(
+      {
+        status,
+        resolutionNote,
+        reviewedBy: req.user.id,
+        reviewedAt: new Date(),
+      },
+      { where: { id: report.id, status: "open" } },
+    );
+    if (!count) return res.status(409).json({ error: "举报已处理，请刷新" });
+    await report.reload();
 
     const app = await MarketApp.findByPk(report.appId, {
       attributes: ["id", "name"],

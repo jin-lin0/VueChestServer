@@ -39,15 +39,24 @@ function reviewFeedback(body, required = false) {
   return { category, message };
 }
 
-async function recordReview(version, actorId, action, feedback = {}) {
-  return MarketAppVersionReview.create({
-    appId: version.appId,
-    versionId: version.id,
-    actorId,
-    action,
-    category: feedback.category || null,
-    message: feedback.message || null,
-  });
+async function recordReview(
+  version,
+  actorId,
+  action,
+  feedback = {},
+  transaction,
+) {
+  return MarketAppVersionReview.create(
+    {
+      appId: version.appId,
+      versionId: version.id,
+      actorId,
+      action,
+      category: feedback.category || null,
+      message: feedback.message || null,
+    },
+    { transaction },
+  );
 }
 
 function parseVersion(value) {
@@ -73,40 +82,6 @@ function compareVersions(left, right) {
   return a.prerelease.localeCompare(b.prerelease, undefined, { numeric: true });
 }
 
-function versionMetadata(app, overrides = {}) {
-  return {
-    name: overrides.name ?? app.name,
-    icon: overrides.icon ?? app.icon,
-    description: overrides.description ?? app.description ?? "",
-    category: overrides.category ?? app.category ?? "",
-    readme: overrides.readme ?? app.readme ?? "",
-    screenshots: overrides.screenshots ?? app.screenshots ?? null,
-  };
-}
-
-async function recordVersion(app, publishedBy, reviewStatus = "approved") {
-  if (!app.fileKey) return null;
-  const payload = {
-    fileKey: app.fileKey,
-    fileUrl: app.fileUrl || publicUrl(app.fileKey),
-    size: app.size,
-    releaseNotes: app.releaseNotes || "",
-    allowNetwork: app.allowNetwork || "[]",
-    permissions: app.permissions || "[]",
-    sha256: app.sha256 || null,
-    metadata: versionMetadata(app),
-    publishedBy: publishedBy || app.uploadedBy,
-    status: "active",
-    reviewStatus,
-  };
-  const [version, created] = await MarketAppVersion.findOrCreate({
-    where: { appId: app.id, version: app.version },
-    defaults: { appId: app.id, version: app.version, ...payload },
-  });
-  if (!created) await version.update(payload);
-  return version;
-}
-
 function canViewApp(app, user) {
   if (!app) return false;
   return (
@@ -116,20 +91,46 @@ function canViewApp(app, user) {
   );
 }
 
-async function createPendingVersion(app, payload, userId, fileSize) {
+function versionMetadata(app) {
+  const { name, icon, description, category, readme, screenshots } = app;
+  return { name, icon, description, category, readme, screenshots };
+}
+
+// 应用资料和发布包独立维护。发布或回退版本只切换包相关字段。
+function releaseFields(version) {
+  return {
+    version: version.version,
+    fileKey: version.fileKey,
+    fileUrl: version.fileUrl,
+    size: version.size,
+    releaseNotes: version.releaseNotes || "",
+    allowNetwork: version.allowNetwork || "[]",
+    permissions: version.permissions || "[]",
+    sha256: version.sha256,
+  };
+}
+
+async function createPendingVersion(
+  app,
+  payload,
+  userId,
+  fileSize,
+  transaction,
+) {
   const version = String(payload.version || "").trim();
-  if (compareVersions(version, app.version) <= 0) {
-    const error = new Error(`新版本必须高于当前线上版本 v${app.version}`);
-    error.status = 400;
-    throw error;
+  if (app.status === "approved" && compareVersions(version, app.version) <= 0) {
+    throw Object.assign(
+      new Error(`新版本必须高于当前线上版本 v${app.version}`),
+      { status: 409 },
+    );
   }
   const existing = await MarketAppVersion.findOne({
     where: { appId: app.id, version },
+    transaction,
+    lock: true,
   });
-  if (existing && existing.reviewStatus === "approved") {
-    const error = new Error("该版本号已发布，请提高版本号");
-    error.status = 409;
-    throw error;
+  if (existing && ["pending", "approved"].includes(existing.reviewStatus)) {
+    throw Object.assign(new Error("该版本号已发布或正在审核"), { status: 409 });
   }
   const values = {
     appId: app.id,
@@ -141,16 +142,7 @@ async function createPendingVersion(app, payload, userId, fileSize) {
     allowNetwork: JSON.stringify(parseAllowNetwork(payload.allowNetwork)),
     permissions: serializePermissions(payload.permissions),
     sha256: normalizeSha256(payload.sha256, true),
-    metadata: versionMetadata(app, {
-      name: payload.name,
-      icon: payload.icon,
-      description: payload.description,
-      category: payload.category,
-      readme: payload.readme,
-      screenshots: Array.isArray(payload.screenshots)
-        ? JSON.stringify(payload.screenshots)
-        : app.screenshots,
-    }),
+    metadata: versionMetadata(app),
     publishedBy: userId,
     status: "active",
     reviewStatus: "pending",
@@ -158,50 +150,72 @@ async function createPendingVersion(app, payload, userId, fileSize) {
     reviewNote: null,
     reviewedBy: null,
     reviewedAt: null,
+    submissionCount: (existing?.submissionCount || 0) + 1,
   };
-  let pending;
-  if (existing) {
-    await existing.update({
-      ...values,
-      submissionCount: Number(existing.submissionCount || 1) + 1,
-    });
-    pending = existing;
-  } else {
-    pending = await MarketAppVersion.create({ ...values, submissionCount: 1 });
+  const pending = existing
+    ? await existing.update(values, { transaction })
+    : await MarketAppVersion.create(values, { transaction });
+  await recordReview(
+    pending,
+    userId,
+    existing ? "resubmitted" : "submitted",
+    {},
+    transaction,
+  );
+  // 首次发布未通过前，主表指向最近一次提交，避免显示旧包。
+  if (app.status !== "approved") {
+    await app.update(
+      { ...releaseFields(pending), status: "pending" },
+      { transaction },
+    );
   }
-  await recordReview(pending, userId, existing ? "resubmitted" : "submitted");
   return pending;
 }
 
-async function approveVersion(app, version, reviewerId, feedback = {}) {
-  const metadata = version.metadata || {};
-  await app.update({
-    name: metadata.name || app.name,
-    icon: metadata.icon || app.icon,
-    description: metadata.description ?? app.description,
-    category: metadata.category ?? app.category,
-    readme: metadata.readme ?? app.readme,
-    screenshots: metadata.screenshots ?? app.screenshots,
-    version: version.version,
-    fileKey: version.fileKey,
-    fileUrl: version.fileUrl,
-    size: version.size,
-    releaseNotes: version.releaseNotes || "",
-    allowNetwork: version.allowNetwork || "[]",
-    permissions: version.permissions || "[]",
-    sha256: version.sha256 || null,
-    status: "approved",
-    isListed: true,
+async function approveVersion(
+  app,
+  version,
+  reviewerId,
+  feedback = {},
+  transaction,
+) {
+  await app.update(
+    {
+      ...releaseFields(version),
+      status: "approved",
+    },
+    { transaction },
+  );
+  await version.update(
+    {
+      reviewStatus: "approved",
+      status: "active",
+      reviewCategory: feedback.category || null,
+      reviewNote: feedback.message || null,
+      reviewedBy: reviewerId,
+      reviewedAt: new Date(),
+    },
+    { transaction },
+  );
+  await recordReview(version, reviewerId, "approved", feedback, transaction);
+}
+
+async function syncUnpublishedApp(app, transaction) {
+  if (app.status === "approved") return;
+  const pending = await MarketAppVersion.findOne({
+    where: { appId: app.id, reviewStatus: "pending" },
+    order: [
+      ["updatedAt", "DESC"],
+      ["id", "DESC"],
+    ],
+    transaction,
   });
-  await version.update({
-    reviewStatus: "approved",
-    status: "active",
-    reviewCategory: feedback.category || null,
-    reviewNote: feedback.message || null,
-    reviewedBy: reviewerId,
-    reviewedAt: new Date(),
-  });
-  await recordReview(version, reviewerId, "approved", feedback);
+  await app.update(
+    pending
+      ? { ...releaseFields(pending), status: "pending" }
+      : { status: "rejected" },
+    { transaction },
+  );
 }
 
 function parseAllowNetwork(raw) {
@@ -230,6 +244,7 @@ module.exports = {
   createPendingVersion,
   parseAllowNetwork,
   recordReview,
-  recordVersion,
+  releaseFields,
+  syncUnpublishedApp,
   reviewFeedback,
 };

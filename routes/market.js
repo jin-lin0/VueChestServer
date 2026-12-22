@@ -8,11 +8,8 @@ const AppComment = require("../models/appComment");
 const { authMiddleware, optionalAuth } = require("../middleware/auth");
 const { adminOnly, isAdmin } = require("../middleware/superAdmin");
 const { publicUrl, headObject, deleteObject } = require("../utils/r2");
-const {
-  normalizeSha256,
-  assertObjectIntegrity,
-} = require("../utils/bundleIntegrity");
-const { parsePermissions, serializePermissions } = require("../utils/permissions");
+const { assertObjectIntegrity } = require("../utils/bundleIntegrity");
+const { parsePermissions } = require("../utils/permissions");
 const {
   VERSION_RE,
   approveVersion,
@@ -21,9 +18,11 @@ const {
   createPendingVersion,
   parseAllowNetwork,
   recordReview,
-  recordVersion,
+  releaseFields,
+  syncUnpublishedApp,
   reviewFeedback,
 } = require("../services/marketVersionService");
+const { adminVersions, parseScreenshots } = require("../services/marketAdmin");
 const { safeNotify } = require("../services/notificationService");
 const { notifyReviewResult } = require("../services/marketNotifications");
 
@@ -87,7 +86,8 @@ router.get("/ranking", async (req, res) => {
     ratingRows.map((row) => [
       Number(row.appId),
       {
-        average: row.average == null ? null : Number(Number(row.average).toFixed(1)),
+        average:
+          row.average == null ? null : Number(Number(row.average).toFixed(1)),
         count: Number(row.count) || 0,
       },
     ]),
@@ -135,7 +135,17 @@ const APP_LIST_ATTRIBUTES = [
 
 // 获取应用列表（公开市场只返回已通过的应用）
 router.get("/apps", optionalAuth, async (req, res) => {
-  const { category, keyword, page, limit, ids, status } = req.query;
+  const {
+    category,
+    keyword,
+    page,
+    limit,
+    ids,
+    status,
+    official,
+    listed,
+    sort,
+  } = req.query;
   // 分页参数限制为有效范围，避免非法 OFFSET 或 LIMIT。
   const pageNum = toBoundedInt(page, { fallback: 1, max: MAX_PAGE });
   const limitNum = toBoundedInt(limit, { fallback: 20, max: 50 });
@@ -150,8 +160,20 @@ router.get("/apps", optionalAuth, async (req, res) => {
     where.status = "approved";
     // 目录隐藏不影响已安装用户获取元信息，与详情接口保持一致。
     if (batchIds === null) where.isListed = true;
-  } else if (batchIds === null && ["pending", "approved", "rejected"].includes(status)) {
+  } else if (
+    batchIds === null &&
+    ["pending", "approved", "rejected"].includes(status)
+  ) {
     where.status = status;
+  }
+  const adminList = isAdmin(req.user) && batchIds === null;
+  if (adminList) {
+    if (["true", "false"].includes(official))
+      where.isOfficial = official === "true";
+    if (["true", "false"].includes(listed)) {
+      where.isListed = listed === "true";
+      where.status = "approved";
+    }
   }
   if (category) {
     where.category = category;
@@ -183,14 +205,29 @@ router.get("/apps", optionalAuth, async (req, res) => {
     // 因为请求的 id 里可能有审核未通过或已删除的应用。
     return res.json({
       success: true,
-      data: { items, total: items.length, page: 1, limit: items.length, totalPages: 1 },
+      data: {
+        items,
+        total: items.length,
+        page: 1,
+        limit: items.length,
+        totalPages: 1,
+      },
     });
   }
 
   const { rows, count } = await MarketApp.findAndCountAll({
     where,
     attributes: APP_LIST_ATTRIBUTES,
-    order: [["createdAt", "DESC"]],
+    order:
+      adminList && ["downloads", "updatedAt"].includes(sort)
+        ? [
+            [sort, "DESC"],
+            ["id", "DESC"],
+          ]
+        : [
+            ["createdAt", "DESC"],
+            ["id", "DESC"],
+          ],
     offset,
     limit: limitNum,
   });
@@ -250,13 +287,7 @@ router.get("/apps/:id", optionalAuth, async (req, res) => {
   const data = app.toJSON();
   data.allowNetwork = parseAllowNetwork(data.allowNetwork);
   data.permissions = parsePermissions(data.permissions);
-  if (data.screenshots) {
-    try {
-      data.screenshots = JSON.parse(data.screenshots);
-    } catch {
-      data.screenshots = [];
-    }
-  }
+  data.screenshots = parseScreenshots(data.screenshots);
 
   res.json({ success: true, data });
 });
@@ -264,7 +295,7 @@ router.get("/apps/:id", optionalAuth, async (req, res) => {
 // 获取版本历史。普通用户只看到可用版本，管理员和上传者可看到已下架版本。
 router.get("/apps/:id/versions", optionalAuth, async (req, res) => {
   const app = await MarketApp.findByPk(req.params.id);
-  if (!(await canViewApp(app, req.user))) {
+  if (!canViewApp(app, req.user)) {
     return res.status(404).json({ error: "应用不存在" });
   }
   const privileged =
@@ -272,7 +303,8 @@ router.get("/apps/:id/versions", optionalAuth, async (req, res) => {
   const versions = await MarketAppVersion.findAll({
     where: {
       appId: app.id,
-      ...(privileged ? {} : { status: "active", reviewStatus: "approved" }),
+      reviewStatus: "approved",
+      ...(privileged ? {} : { status: "active" }),
     },
     attributes: [
       "id",
@@ -336,52 +368,55 @@ router.get("/apps/:id/versions/:versionId/download", async (req, res) => {
   });
 });
 
-// 管理员下架/恢复版本。下架当前版本时自动回退市场最新版。
+function fail(status, message) {
+  throw Object.assign(new Error(message), { status });
+}
+
+async function lockedApp(id, transaction) {
+  const app = await MarketApp.findByPk(id, { transaction, lock: true });
+  if (!app) fail(404, "应用不存在");
+  return app;
+}
+
 router.put(
   "/apps/:id/versions/:versionId/status",
   authMiddleware,
   adminOnly,
   async (req, res) => {
-    const status = req.body?.status;
-    if (!["active", "yanked"].includes(status)) {
-      return res.status(400).json({ error: "版本状态无效" });
-    }
-    const app = await MarketApp.findByPk(req.params.id);
-    const version = await MarketAppVersion.findOne({
-      where: { id: req.params.versionId, appId: req.params.id },
-    });
-    if (!app || !version)
-      return res.status(404).json({ error: "应用版本不存在" });
-
-    if (status === "yanked" && version.version === app.version) {
-      const fallback = await MarketAppVersion.findOne({
+    const { status } = req.body;
+    if (!["active", "yanked"].includes(status)) fail(400, "版本状态无效");
+    const data = await MarketApp.sequelize.transaction(async (transaction) => {
+      const app = await lockedApp(req.params.id, transaction);
+      const version = await MarketAppVersion.findOne({
         where: {
+          id: req.params.versionId,
           appId: app.id,
-          status: "active",
           reviewStatus: "approved",
-          id: { [Op.ne]: version.id },
         },
-        order: [["createdAt", "DESC"]],
+        transaction,
+        lock: true,
       });
-      if (!fallback) {
-        return res
-          .status(400)
-          .json({ error: "当前版本是唯一可用版本，无法下架" });
+      if (!version) fail(404, "已审核版本不存在");
+      if (status === "yanked" && version.version === app.version) {
+        const candidates = await MarketAppVersion.findAll({
+          where: {
+            appId: app.id,
+            status: "active",
+            reviewStatus: "approved",
+            id: { [Op.ne]: version.id },
+          },
+          transaction,
+        });
+        const fallback = candidates.sort((a, b) =>
+          compareVersions(b.version, a.version),
+        )[0];
+        if (!fallback) fail(400, "当前版本是唯一可用版本，无法下架");
+        await app.update(releaseFields(fallback), { transaction });
       }
-      await app.update({
-        version: fallback.version,
-        fileKey: fallback.fileKey,
-        fileUrl: fallback.fileUrl,
-        size: fallback.size,
-        releaseNotes: fallback.releaseNotes || "",
-        allowNetwork: fallback.allowNetwork || "[]",
-        permissions: fallback.permissions || "[]",
-        sha256: fallback.sha256 || null,
-      });
-    }
-
-    await version.update({ status });
-    res.json({ success: true, data: { id: version.id, status } });
+      await version.update({ status }, { transaction });
+      return { id: version.id, status, currentVersion: app.version };
+    });
+    res.json({ success: true, data });
   },
 );
 
@@ -428,413 +463,314 @@ router.get("/apps/:id/download", async (req, res) => {
   });
 });
 
-// 上传应用（任何登录用户都可以上传，状态为 pending）
-router.post("/apps", authMiddleware, async (req, res) => {
-  const {
-    name,
-    icon,
-    description,
-    version,
-    category,
-    fileKey,
-    fileSize,
-    screenshots,
-    readme,
-    releaseNotes,
-    allowNetwork,
-    permissions,
-    sha256,
-  } = req.body;
+function validateProfile(body) {
+  const fields = {};
+  for (const [key, max] of [
+    ["name", 100],
+    ["icon", 50],
+    ["category", 50],
+  ]) {
+    if (body[key] === undefined) continue;
+    const value = typeof body[key] === "string" ? body[key].trim() : "";
+    if (key !== "category" && !value) fail(400, "名称和图标不能为空");
+    if (value.length > max) fail(400, "名称、图标或分类过长");
+    fields[key] = value;
+  }
+  for (const key of ["description", "readme"]) {
+    if (typeof body[key] === "string") fields[key] = body[key];
+  }
+  if (body.screenshots !== undefined) {
+    if (
+      !Array.isArray(body.screenshots) ||
+      body.screenshots.length > 3 ||
+      body.screenshots.some(
+        (url) => typeof url !== "string" || !/^https?:\/\//i.test(url),
+      )
+    ) {
+      fail(400, "最多上传 3 张有效截图");
+    }
+    fields.screenshots = JSON.stringify(body.screenshots);
+  }
+  return fields;
+}
 
+router.post("/apps", authMiddleware, async (req, res) => {
+  const { appId, fileKey, sha256 } = req.body;
+  const updating = appId !== undefined;
+  if (updating && (!Number.isSafeInteger(appId) || appId <= 0))
+    fail(400, "应用 ID 无效");
   if (
-    !name ||
-    !icon ||
-    !fileKey ||
+    typeof fileKey !== "string" ||
     !fileKey.startsWith(`apps/${req.user.id}/`)
   ) {
-    return res.status(400).json({ error: "名称、图标和应用文件不能为空" });
+    fail(400, "应用文件路径无效");
   }
-  if (version && !VERSION_RE.test(String(version).trim())) {
-    return res
-      .status(400)
-      .json({ error: "版本号格式无效，请使用如 1.2.0 或 1.2.0-beta.1" });
+  const version = String(req.body.version || (updating ? "" : "1.0.0")).trim();
+  if (!VERSION_RE.test(version) || version.length > 20)
+    fail(400, "版本号格式无效");
+  const file = await headObject(fileKey).catch(() => null);
+  if (!file?.ContentLength || file.ContentLength > 10 * 1024 * 1024) {
+    fail(400, "应用文件不存在或大小不符合要求");
   }
-  const fileObject = await headObject(fileKey).catch(() => null);
-  if (
-    !fileObject ||
-    !fileObject.ContentLength ||
-    fileObject.ContentLength > 10 * 1024 * 1024
-  ) {
-    return res.status(400).json({ error: "应用文件不存在或大小不符合要求" });
-  }
-  const verifiedSha256 = assertObjectIntegrity(fileObject, sha256, true);
-
-  if (Array.isArray(screenshots) && screenshots.length > 3) {
-    return res.status(400).json({ error: "最多上传 3 张截图" });
-  }
-
-  // 幂等发布：同名 + 同作者已存在则更新（官方重发直接通过审核），否则新建
-  const existing = await MarketApp.findOne({
-    where: { name, uploadedBy: req.user.id },
-  });
-  if (existing) {
-    await recordVersion(existing, existing.uploadedBy);
-    if (!isAdmin(req.user)) {
-      const pending = await createPendingVersion(
-        existing,
-        req.body,
-        req.user.id,
-        fileObject.ContentLength || Number(fileSize),
-      );
-      return res.status(202).json({
-        success: true,
-        message: "新版本已提交审核",
-        data: {
-          id: existing.id,
-          name: existing.name,
-          version: pending.version,
-          status: pending.reviewStatus,
-          versionId: pending.id,
-        },
+  const verified = assertObjectIntegrity(file, sha256, true);
+  const admin = isAdmin(req.user);
+  const result = await MarketApp.sequelize.transaction(async (transaction) => {
+    let app;
+    if (updating) {
+      app = await lockedApp(appId, transaction);
+      if (!admin && app.uploadedBy !== req.user.id) fail(403, "无权发布此应用");
+    } else {
+      const profile = validateProfile(req.body);
+      if (!profile.name || !profile.icon) fail(400, "名称和图标不能为空");
+      const existing = await MarketApp.findOne({
+        where: { name: profile.name, uploadedBy: req.user.id },
+        transaction,
+        lock: true,
       });
+      if (existing) fail(409, "同名应用已存在，请从应用列表发布新版本");
+      app = await MarketApp.create(
+        {
+          ...profile,
+          version,
+          uploadedBy: req.user.id,
+          author: req.user.username,
+          status: "pending",
+          isListed: true,
+        },
+        { transaction },
+      );
     }
-    await existing.update({
-      icon,
-      description: description || existing.description || "",
-      version: version || existing.version,
-      category: category || existing.category,
-      fileKey,
-      fileUrl: publicUrl(fileKey),
-      size: fileObject.ContentLength || Number(fileSize) || existing.size,
-      readme: readme || existing.readme || "",
-      releaseNotes: releaseNotes || "",
-      allowNetwork: JSON.stringify(parseAllowNetwork(allowNetwork)),
-      permissions: serializePermissions(permissions),
-      sha256: verifiedSha256,
-      status: isAdmin(req.user) ? "approved" : existing.status,
-    });
-    await recordVersion(existing, req.user.id);
-    return res.status(200).json({
-      success: true,
-      message: "更新成功",
-      data: {
-        id: existing.id,
-        name: existing.name,
-        version: existing.version,
-        status: existing.status,
+    const submission = await createPendingVersion(
+      app,
+      {
+        ...req.body,
+        version,
+        sha256: verified,
+        allowNetwork:
+          req.body.allowNetwork ?? parseAllowNetwork(app.allowNetwork),
       },
-    });
-  }
-
-  const app = await MarketApp.create({
-    name,
-    icon,
-    description: description || "",
-    version: version || "1.0.0",
-    author: req.user.username,
-    category: category || "",
-    fileKey,
-    fileUrl: publicUrl(fileKey),
-    size: fileObject.ContentLength || Number(fileSize) || null,
-    screenshots: screenshots ? JSON.stringify(screenshots) : null,
-    readme: readme || "",
-    releaseNotes: releaseNotes || "",
-    allowNetwork: JSON.stringify(parseAllowNetwork(allowNetwork)),
-    permissions: serializePermissions(permissions),
-    sha256: verifiedSha256,
-    uploadedBy: req.user.id,
-    status: isAdmin(req.user) ? "approved" : "pending",
-    isListed: true,
-  });
-  const createdVersion = await recordVersion(
-    app,
-    req.user.id,
-    isAdmin(req.user) ? "approved" : "pending",
-  );
-  if (createdVersion) {
-    await recordReview(
-      createdVersion,
       req.user.id,
-      isAdmin(req.user) ? "approved" : "submitted",
+      file.ContentLength,
+      transaction,
     );
-  }
-
-  res.status(201).json({
-    success: true,
-    message: "上传成功，等待管理员审核",
-    data: {
+    if (admin)
+      await approveVersion(app, submission, req.user.id, {}, transaction);
+    return {
       id: app.id,
       name: app.name,
-      version: app.version,
-      status: app.status === "approved" ? "approved" : "pending",
-    },
+      version,
+      versionId: submission.id,
+      status: submission.reviewStatus,
+      isListed: app.isListed,
+    };
+  });
+  res.status(updating ? (admin ? 200 : 202) : 201).json({
+    success: true,
+    message: admin ? "发布成功" : "已提交审核",
+    data: result,
   });
 });
 
-// 审核通过应用
-router.post(
-  "/apps/:id/approve",
-  authMiddleware,
-  adminOnly,
-  async (req, res) => {
-    const app = await MarketApp.findByPk(req.params.id);
-    if (!app) {
-      return res.status(404).json({ error: "应用不存在" });
-    }
-    if (app.status === "approved") {
-      return res.status(400).json({ error: "应用已通过审核" });
-    }
-
-    const version = await MarketAppVersion.findOne({
-      where: { appId: app.id, version: app.version },
-    });
-    const feedback = reviewFeedback(req.body);
-    if (version) await approveVersion(app, version, req.user.id, feedback);
-    else {
-      await app.update({ status: "approved", isListed: true });
-      await recordVersion(app, req.user.id, "approved");
-    }
-
-    await safeNotify(
-      notifyReviewResult({
-        app,
-        version,
-        approved: true,
-        category: feedback.category,
-        note: feedback.message,
-        actorId: req.user.id,
-      }),
-    );
-
-    res.json({
-      success: true,
-      message: "应用已通过审核",
-    });
-  },
-);
-
-// 审核拒绝应用
-router.post("/apps/:id/reject", authMiddleware, adminOnly, async (req, res) => {
-  const app = await MarketApp.findByPk(req.params.id);
-  if (!app) {
-    return res.status(404).json({ error: "应用不存在" });
-  }
-  if (app.status === "rejected") {
-    return res.status(400).json({ error: "应用已被拒绝" });
-  }
-
-  const feedback = reviewFeedback(req.body, true);
-  const versions = await MarketAppVersion.findAll({
-    where: { appId: app.id, reviewStatus: "pending" },
-  });
-  await app.update({ status: "rejected" });
-  for (const version of versions) {
-    await version.update({
-      reviewStatus: "rejected",
-      reviewCategory: feedback.category,
-      reviewNote: feedback.message,
-      reviewedBy: req.user.id,
-      reviewedAt: new Date(),
-    });
-    await recordReview(version, req.user.id, "rejected", feedback);
-  }
-
-  await safeNotify(
-    notifyReviewResult({
-      app,
-      version: versions.length === 1 ? versions[0] : null,
-      approved: false,
-      category: feedback.category,
-      note: feedback.message,
-      actorId: req.user.id,
-    }),
-  );
-
-  res.json({
-    success: true,
-    message: "应用已拒绝",
-  });
+router.get("/admin/counts", authMiddleware, adminOnly, async (_req, res) => {
+  const [catalog, reviews, reports] = await Promise.all([
+    MarketApp.count(),
+    MarketAppVersion.count({ where: { reviewStatus: "pending" } }),
+    AppReport.count({ where: { status: "open" } }),
+  ]);
+  res.json({ success: true, data: { catalog, reviews, reports } });
 });
 
 router.get(
-  "/admin/pending-versions",
+  "/admin/categories",
   authMiddleware,
   adminOnly,
-  async (req, res) => {
-    const versions = await MarketAppVersion.findAll({
-      where: { reviewStatus: "pending" },
-      order: [["createdAt", "ASC"]],
+  async (_req, res) => {
+    const rows = await MarketApp.findAll({
+      attributes: ["category"],
+      group: ["category"],
+      raw: true,
     });
-    const apps = await MarketApp.findAll({
-      where: {
-        id: { [Op.in]: [...new Set(versions.map((version) => version.appId))] },
-      },
-      attributes: ["id", "name", "icon", "uploadedBy", "version", "status"],
-    });
-    const appMap = new Map(apps.map((app) => [app.id, app.toJSON()]));
     res.json({
       success: true,
-      data: versions.map((version) => ({
-        ...version.toJSON(),
-        app: appMap.get(version.appId),
-      })),
+      data: rows.map((row) => row.category).filter(Boolean),
     });
   },
 );
 
-router.post(
-  "/apps/:id/versions/:versionId/approve",
+router.get("/admin/versions", authMiddleware, adminOnly, async (req, res) => {
+  const appId = req.query.appId && Number(req.query.appId);
+  if (
+    req.query.appId !== undefined &&
+    (!Number.isSafeInteger(appId) || appId < 1)
+  )
+    fail(400, "应用 ID 无效");
+  const data = await adminVersions({
+    appId,
+    history: req.query.view === "history",
+  });
+  res.json({ success: true, data });
+});
+
+router.get(
+  "/admin/apps/:id/versions/:versionId",
+  authMiddleware,
+  adminOnly,
+  async (req, res) => {
+    const [data] = await adminVersions({
+      appId: req.params.id,
+      versionId: req.params.versionId,
+    });
+    if (!data?.app) fail(404, "版本不存在");
+    res.json({ success: true, data });
+  },
+);
+
+// 管理端取包独立于市场下载，既不递增下载量，也不进入市场下载趋势。
+router.get(
+  "/admin/apps/:id/download",
   authMiddleware,
   adminOnly,
   async (req, res) => {
     const app = await MarketApp.findByPk(req.params.id);
-    const version = await MarketAppVersion.findOne({
-      where: {
-        id: req.params.versionId,
-        appId: req.params.id,
-        reviewStatus: "pending",
+    if (!app) fail(404, "应用不存在");
+    const target =
+      req.query.versionId === undefined
+        ? app
+        : await MarketAppVersion.findOne({
+            where: { appId: app.id, id: req.query.versionId },
+          });
+    if (!target?.fileKey) fail(404, "此版本没有可下载的应用包");
+    res.json({
+      success: true,
+      data: {
+        name: app.name,
+        version: target.version,
+        fileUrl: target.fileUrl || publicUrl(target.fileKey),
+        sha256: target.sha256,
       },
     });
-    if (!app || !version)
-      return res.status(404).json({ error: "待审核版本不存在" });
-    if (
-      app.status === "approved" &&
-      compareVersions(version.version, app.version) <= 0
-    ) {
-      return res.status(409).json({
-        error: `线上版本已是 v${app.version}，不能批准较低或相同版本`,
+  },
+);
+
+router.put(
+  "/admin/apps/:id/listing",
+  authMiddleware,
+  adminOnly,
+  async (req, res) => {
+    if (typeof req.body?.isListed !== "boolean") fail(400, "上下架状态无效");
+    const app = await MarketApp.findByPk(req.params.id);
+    if (!app) fail(404, "应用不存在");
+    if (app.status !== "approved") fail(400, "只有已通过审核的应用可以上下架");
+    await app.update({ isListed: req.body.isListed });
+    res.json({ success: true, data: { id: app.id, isListed: app.isListed } });
+  },
+);
+
+for (const action of ["approve", "reject"]) {
+  router.post(
+    `/apps/:id/versions/:versionId/${action}`,
+    authMiddleware,
+    adminOnly,
+    async (req, res) => {
+      const approved = action === "approve";
+      const feedback = reviewFeedback(req.body, !approved);
+      const { app, version } = await MarketApp.sequelize.transaction(
+        async (transaction) => {
+          const app = await lockedApp(req.params.id, transaction);
+          const version = await MarketAppVersion.findOne({
+            where: {
+              id: req.params.versionId,
+              appId: app.id,
+              reviewStatus: "pending",
+            },
+            transaction,
+            lock: true,
+          });
+          if (!version) fail(409, "该版本已处理，请刷新列表");
+          if (
+            req.body?.submissionCount !== undefined &&
+            req.body.submissionCount !== version.submissionCount
+          ) {
+            fail(409, "该版本已重新提交，请重新查看");
+          }
+          if (approved) {
+            if (
+              app.status === "approved" &&
+              compareVersions(version.version, app.version) <= 0
+            ) {
+              fail(409, `线上版本已是 v${app.version}，不能批准较低或相同版本`);
+            }
+            await approveVersion(
+              app,
+              version,
+              req.user.id,
+              feedback,
+              transaction,
+            );
+          } else {
+            await version.update(
+              {
+                reviewStatus: "rejected",
+                reviewCategory: feedback.category,
+                reviewNote: feedback.message,
+                reviewedBy: req.user.id,
+                reviewedAt: new Date(),
+              },
+              { transaction },
+            );
+            await recordReview(
+              version,
+              req.user.id,
+              "rejected",
+              feedback,
+              transaction,
+            );
+            await syncUnpublishedApp(app, transaction);
+          }
+          return { app, version };
+        },
+      );
+      await safeNotify(
+        notifyReviewResult({
+          app,
+          version,
+          approved,
+          category: feedback.category,
+          note: feedback.message,
+          actorId: req.user.id,
+        }),
+      );
+      res.json({
+        success: true,
+        message: approved ? "版本已通过" : "版本已拒绝",
       });
-    }
-    const approvedFeedback = reviewFeedback(req.body);
-    await approveVersion(app, version, req.user.id, approvedFeedback);
-    await safeNotify(
-      notifyReviewResult({
-        app,
-        version,
-        approved: true,
-        category: approvedFeedback.category,
-        note: approvedFeedback.message,
-        actorId: req.user.id,
-      }),
-    );
-    res.json({ success: true, message: `v${version.version} 已通过审核` });
-  },
-);
+    },
+  );
+}
 
-router.post(
-  "/apps/:id/versions/:versionId/reject",
-  authMiddleware,
-  adminOnly,
-  async (req, res) => {
-    const app = await MarketApp.findByPk(req.params.id);
-    const version = await MarketAppVersion.findOne({
-      where: {
-        id: req.params.versionId,
-        appId: req.params.id,
-        reviewStatus: "pending",
-      },
-    });
-    if (!app || !version)
-      return res.status(404).json({ error: "待审核版本不存在" });
-    const feedback = reviewFeedback(req.body, true);
-    await version.update({
-      reviewStatus: "rejected",
-      reviewCategory: feedback.category,
-      reviewNote: feedback.message,
-      reviewedBy: req.user.id,
-      reviewedAt: new Date(),
-    });
-    await recordReview(version, req.user.id, "rejected", feedback);
-    if (app.status === "pending") await app.update({ status: "rejected" });
-    await safeNotify(
-      notifyReviewResult({
-        app,
-        version,
-        approved: false,
-        category: feedback.category,
-        note: feedback.message,
-        actorId: req.user.id,
-      }),
-    );
-    res.json({ success: true, message: `v${version.version} 已拒绝` });
-  },
-);
-
-// 更新应用
 router.put("/apps/:id", authMiddleware, adminOnly, async (req, res) => {
   const app = await MarketApp.findByPk(req.params.id);
-
-  if (!app) {
-    return res.status(404).json({ error: "应用不存在" });
+  if (!app) fail(404, "应用不存在");
+  const fields = validateProfile(req.body);
+  if (typeof req.body.isOfficial === "boolean")
+    fields.isOfficial = req.body.isOfficial;
+  if (Object.keys(req.body).some((key) => !Object.hasOwn(fields, key))) {
+    fail(400, "此处只能修改应用资料");
   }
-
-  const {
-    name,
-    icon,
-    description,
-    version,
-    category,
-    fileKey,
-    screenshots,
-    readme,
-    releaseNotes,
-    status,
-    allowNetwork,
-    permissions,
-    isOfficial,
-    sha256,
-  } = req.body;
-
-  const updateData = {};
-  if (Array.isArray(screenshots) && screenshots.length > 3) {
-    return res.status(400).json({ error: "最多上传 3 张截图" });
-  }
-  if (version !== undefined && !VERSION_RE.test(String(version).trim())) {
-    return res
-      .status(400)
-      .json({ error: "版本号格式无效，请使用如 1.2.0 或 1.2.0-beta.1" });
-  }
-  if (name !== undefined) updateData.name = name;
-  if (icon !== undefined) updateData.icon = icon;
-  if (description !== undefined) updateData.description = description;
-  if (version !== undefined) updateData.version = version;
-  if (category !== undefined) updateData.category = category;
-  if (Array.isArray(screenshots))
-    updateData.screenshots = JSON.stringify(screenshots);
-  if (readme !== undefined) updateData.readme = readme;
-  if (releaseNotes !== undefined) updateData.releaseNotes = releaseNotes;
-  if (status !== undefined) updateData.status = status;
-  if (allowNetwork !== undefined)
-    updateData.allowNetwork = JSON.stringify(parseAllowNetwork(allowNetwork));
-  if (permissions !== undefined)
-    updateData.permissions = serializePermissions(permissions);
-  if (isOfficial !== undefined) updateData.isOfficial = !!isOfficial;
-
-  if (fileKey !== undefined) {
-    if (typeof fileKey !== "string" || !fileKey.startsWith("apps/")) {
-      return res.status(400).json({ error: "应用文件路径无效" });
-    }
-    const fileObject = await headObject(fileKey).catch(() => null);
-    if (
-      !fileObject?.ContentLength ||
-      fileObject.ContentLength > 10 * 1024 * 1024
-    ) {
-      return res.status(400).json({ error: "应用文件不存在或大小不符合要求" });
-    }
-    updateData.fileKey = fileKey;
-    updateData.fileUrl = publicUrl(fileKey);
-    updateData.size = fileObject.ContentLength;
-    updateData.sha256 = assertObjectIntegrity(fileObject, sha256, true);
-  }
-
-  await recordVersion(app, app.uploadedBy);
-  await app.update(updateData);
-  await recordVersion(app, req.user.id);
-
-  res.json({
-    success: true,
-    message: "更新成功",
-  });
+  if (
+    fields.name &&
+    fields.name !== app.name &&
+    (await MarketApp.findOne({
+      where: {
+        name: fields.name,
+        uploadedBy: app.uploadedBy,
+        id: { [Op.ne]: app.id },
+      },
+    }))
+  )
+    fail(409, "同一作者已存在同名应用");
+  await app.update(fields);
+  res.json({ success: true, message: "应用已更新" });
 });
 
 // 删除应用
