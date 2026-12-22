@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const { detectDevice } = require("../services/authSessionService");
-const { sanitizeWorkspaceConfig } = require("../utils/workspaceConfig");
+const { sanitizeAppearance, sanitizeWorkspaceConfig } = require("../utils/workspaceConfig");
 
 test("auth session helper detects device, browser and forwarded IP", () => {
   assert.deepEqual(
@@ -71,4 +71,61 @@ test("workspace config preserves emoji and spacing in the name", () => {
   const config = sanitizeWorkspaceConfig({ workspaces: [{ id: "main", name, items: [] }] });
   assert.equal(config.workspaces[0].name, name);
   assert.equal(Object.hasOwn(config.workspaces[0], "icon"), false);
+});
+
+test("工作区外观只同步有效的展示参数，过滤图片内容和未知字段", () => {
+  const config = sanitizeWorkspaceConfig({
+    background: { preset: "solid", color: "#a1B2c3", opacity: 20, intensity: 105 },
+    workspaces: [
+      {
+        id: "one",
+        name: "学习",
+        items: [],
+        appearance: {
+          icon: "book",
+          color: "teal",
+          layout: "icons",
+          columns: 5,
+          cardDensity: "compact",
+          showRecent: true,
+          showAppDescriptions: false,
+          background: {
+            preset: "photo",
+            blur: 3,
+            position: "top",
+            url: "private",
+            data: "private",
+            color: "url(test)",
+          },
+          photo: "private",
+        },
+      },
+      {
+        id: "two",
+        name: "工作",
+        items: [],
+        appearance: { icon: "invalid", layout: "flex", columns: 11, background: { preset: "url" } },
+      },
+    ],
+  });
+  assert.deepEqual(config.background, {
+    preset: "solid",
+    color: "#a1B2c3",
+    opacity: 65,
+    intensity: 100,
+  });
+  assert.deepEqual(config.workspaces[0].appearance, {
+    icon: "book",
+    color: "teal",
+    layout: "icons",
+    columns: 5,
+    cardDensity: "compact",
+    showRecent: true,
+    showAppDescriptions: false,
+    background: { preset: "photo", blur: 3, position: "top" },
+  });
+  assert.equal(config.workspaces[1].appearance, undefined);
+  const shared = sanitizeAppearance(config.workspaces[0].appearance, { shared: true });
+  assert.equal(shared.appearance.background, undefined);
+  assert.equal(shared.appearance.icon, "book");
 });

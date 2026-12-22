@@ -63,8 +63,10 @@ function model(rows) {
 const appModel = {
   ...model(apps),
   sequelize: { transaction: (callback) => callback({}) },
-  increment: async () => {
-    apps[0].downloads++;
+  increment: async (field, options) => {
+    const app = apps.find((item) => item.id === Number(options.where.id));
+    app[field] += options.by;
+    if (!options.silent) app.updatedAt = new Date();
   },
 };
 const reportModel = model(reports);
@@ -254,8 +256,13 @@ test("后台可取待审包，市场不可取，只有市场下载增加下载�
   await decide("approve");
   await invoke("get", "/admin/apps/:id/download");
   assert.equal(apps[0].downloads, 0);
+  const before = apps[0].updatedAt;
   await invoke("get", "/apps/:id/download");
   assert.equal(apps[0].downloads, 1);
+  assert.equal(apps[0].updatedAt, before);
+  await invoke("get", "/apps/:id/versions/:versionId/download", { versionId: 1 });
+  assert.equal(apps[0].downloads, 2);
+  assert.equal(apps[0].updatedAt, before);
 });
 
 test("举报处理须填写说明且仅能处理一次，不改变应用上下架状态", async () => {

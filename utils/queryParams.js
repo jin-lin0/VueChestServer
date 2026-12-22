@@ -23,7 +23,7 @@ const MAX_BATCH_IDS = 100;
  * 解析逗号分隔字符串或数组，过滤非法 id 并去重。
  * 要求完整十进制正整数，避免将 1abc、1.5 等输入误解为其他资源 id。
  */
-function parseIdList(value) {
+function parseIdList(value, limit = MAX_BATCH_IDS) {
   const raw = Array.isArray(value) ? value.join(",") : String(value ?? "");
   const ids = raw
     .split(",")
@@ -31,7 +31,7 @@ function parseIdList(value) {
     .filter((item) => /^[0-9]+$/.test(item))
     .map((item) => Number.parseInt(item, 10))
     .filter((id) => Number.isInteger(id) && id > 0);
-  return [...new Set(ids)].slice(0, MAX_BATCH_IDS);
+  return [...new Set(ids)].slice(0, limit);
 }
 
 /** 路径 id 必须完整匹配十进制正整数且处于安全整数范围；不提供默认值。 */

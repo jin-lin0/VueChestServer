@@ -244,7 +244,7 @@ test("不带 ids 时仍是原来的分页路径（批量没有把列表改坏）
   );
 });
 
-test("官方、上下架与排序筛选仅作用于后台应用列表", async () => {
+test("公开市场可按下载排序，但不允许用后台参数查看下架应用", async () => {
   await withMarketRouter({}, async ({ base, calls }) => {
     const url = base + "/api/market/apps?official=false&listed=false&sort=downloads";
     await fetch(url, { headers: { authorization: "Bearer admin" } });
@@ -252,6 +252,32 @@ test("官方、上下架与排序筛选仅作用于后台应用列表", async ()
     assert.deepEqual(calls[0].order, [["downloads", "DESC"], ["id", "DESC"]]);
     await fetch(url);
     assert.deepEqual(calls[1].where, { status: "approved", isListed: true });
-    assert.equal(calls[1].order[0][0], "createdAt");
+    assert.equal(calls[1].order[0][0], "downloads");
+  });
+});
+
+test("市场按可见评分排序，在分页前过滤非官方及已安装应用", async () => {
+  await withMarketRouter({
+    findAndCountAll: () => ({
+      rows: [{ toJSON: () => ({ id: 3, ratingAverage: "4.6667", ratingCount: "3" }) }, makeRow(4)],
+      count: 9,
+    }),
+  }, async ({ base, calls }) => {
+    const res = await fetch(base + "/api/market/apps?official=true&sort=rating&exclude=1,2,2,abc&limit=3&page=2");
+    const { data } = await res.json();
+    const request = calls[0];
+    assert.deepEqual(request.where.id[Op.notIn], [1, 2]);
+    assert.equal(request.where.isOfficial, true);
+    assert.equal(request.where.isListed, true);
+    assert.equal(request.offset, 3);
+    assert.equal(request.order[0][0].val, "ratingAverage");
+    assert.match(request.attributes.find(a => a[1] === "ratingAverage")[0].val, /status = 'visible'/);
+    assert.deepEqual(data.items[0].rating, { average: 4.7, count: 3 });
+    assert.deepEqual(data.items[1].rating, { average: null, count: 0 });
+    assert.equal(data.totalPages, 3);
+    await fetch(base + "/api/market/apps?sort=updatedAt");
+    assert.equal(calls[1].order[0][0], "updatedAt");
+    await fetch(base + "/api/market/apps?sort=invalid");
+    assert.equal(calls[2].order[0][0], "createdAt");
   });
 });

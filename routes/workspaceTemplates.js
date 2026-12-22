@@ -3,9 +3,9 @@ const express = require("express");
 const WorkspaceTemplate = require("../models/workspaceTemplate");
 const { authMiddleware, optionalAuth } = require("../middleware/auth");
 const { isAdmin } = require("../middleware/superAdmin");
+const { APP_KEY_RE, sanitizeAppearance } = require("../utils/workspaceConfig");
 
 const router = express.Router();
-const APP_KEY_RE = /^(builtin|market):\d+$/;
 
 function sanitizeTemplate(raw) {
   if (!raw || typeof raw !== "object") {
@@ -31,6 +31,7 @@ function sanitizeTemplate(raw) {
     name,
     description: String(raw.description || "").trim().slice(0, 255),
     appKeys,
+    ...sanitizeAppearance(raw.appearance, { shared: true }),
   };
 }
 

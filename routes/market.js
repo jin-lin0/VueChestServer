@@ -1,5 +1,5 @@
 const express = require("express");
-const { Op, fn, col } = require("sequelize");
+const { Op, fn, col, literal } = require("sequelize");
 const MarketApp = require("../models/marketApp");
 const MarketAppVersion = require("../models/marketAppVersion");
 const MarketAppVersionReview = require("../models/marketAppVersionReview");
@@ -133,6 +133,24 @@ const APP_LIST_ATTRIBUTES = [
   "updatedAt",
 ];
 
+// 独立子查询避免评论关联造成列表重复或分页总数失真；按评分排序需要在分页前聚合。
+const ratedComments =
+  "FROM app_comments AS review WHERE review.appId = MarketApp.id AND review.status = 'visible' AND review.rating IS NOT NULL";
+const catalogAttributes = [
+  ...APP_LIST_ATTRIBUTES,
+  [literal(`(SELECT AVG(review.rating) ${ratedComments})`), "ratingAverage"],
+  [literal(`(SELECT COUNT(*) ${ratedComments})`), "ratingCount"],
+];
+
+function catalogRow(row) {
+  const { ratingAverage, ratingCount, ...data } = serializeAppRow(row);
+  data.rating = {
+    average: ratingAverage == null ? null : Number(Number(ratingAverage).toFixed(1)),
+    count: Number(ratingCount) || 0,
+  };
+  return data;
+}
+
 // 获取应用列表（公开市场只返回已通过的应用）
 router.get("/apps", optionalAuth, async (req, res) => {
   const {
@@ -145,6 +163,7 @@ router.get("/apps", optionalAuth, async (req, res) => {
     official,
     listed,
     sort,
+    exclude,
   } = req.query;
   // 分页参数限制为有效范围，避免非法 OFFSET 或 LIMIT。
   const pageNum = toBoundedInt(page, { fallback: 1, max: MAX_PAGE });
@@ -159,7 +178,13 @@ router.get("/apps", optionalAuth, async (req, res) => {
   if (!isAdmin(req.user)) {
     where.status = "approved";
     // 目录隐藏不影响已安装用户获取元信息，与详情接口保持一致。
-    if (batchIds === null) where.isListed = true;
+    if (batchIds === null) {
+      where.isListed = true;
+      if (official === "true") where.isOfficial = true;
+      const hidden = parseIdList(exclude, 1001);
+      if (hidden.length > 1000) return res.status(400).json({ error: "排除的应用过多" });
+      if (hidden.length) where.id = { [Op.notIn]: hidden };
+    }
   } else if (
     batchIds === null &&
     ["pending", "approved", "rejected"].includes(status)
@@ -215,19 +240,17 @@ router.get("/apps", optionalAuth, async (req, res) => {
     });
   }
 
+  const order = [];
+  if (!adminList && sort === "rating") {
+    order.push([literal("ratingAverage"), "DESC"], [literal("ratingCount"), "DESC"]);
+  } else {
+    order.push([["downloads", "updatedAt"].includes(sort) ? sort : "createdAt", "DESC"]);
+  }
+  order.push(["id", "DESC"]);
   const { rows, count } = await MarketApp.findAndCountAll({
     where,
-    attributes: APP_LIST_ATTRIBUTES,
-    order:
-      adminList && ["downloads", "updatedAt"].includes(sort)
-        ? [
-            [sort, "DESC"],
-            ["id", "DESC"],
-          ]
-        : [
-            ["createdAt", "DESC"],
-            ["id", "DESC"],
-          ],
+    attributes: adminList ? APP_LIST_ATTRIBUTES : catalogAttributes,
+    order,
     offset,
     limit: limitNum,
   });
@@ -235,7 +258,7 @@ router.get("/apps", optionalAuth, async (req, res) => {
   res.json({
     success: true,
     data: {
-      items: rows.map(serializeAppRow),
+      items: rows.map(adminList ? serializeAppRow : catalogRow),
       total: count,
       page: pageNum,
       limit: limitNum,
@@ -336,6 +359,15 @@ router.get("/apps/:id/versions", optionalAuth, async (req, res) => {
   });
 });
 
+// 下载量不应改变应用的更新时间，否则会干扰「最近更新」排序。
+function countDownload(id) {
+  MarketApp.increment("downloads", {
+    by: 1,
+    where: { id },
+    silent: true,
+  }).catch(() => {});
+}
+
 // 下载指定历史版本。
 router.get("/apps/:id/versions/:versionId/download", async (req, res) => {
   const app = await MarketApp.findByPk(req.params.id, {
@@ -352,9 +384,7 @@ router.get("/apps/:id/versions/:versionId/download", async (req, res) => {
   if (!app || app.status !== "approved" || !version) {
     return res.status(404).json({ error: "应用版本不存在或已下架" });
   }
-  MarketApp.increment("downloads", { by: 1, where: { id: app.id } }).catch(
-    () => {},
-  );
+  countDownload(app.id);
   res.json({
     success: true,
     data: {
@@ -443,11 +473,7 @@ router.get("/apps/:id/download", async (req, res) => {
     return res.status(403).json({ error: "应用尚未通过审核" });
   }
 
-  // 增加下载计数（异步，不阻塞）
-  MarketApp.increment("downloads", {
-    by: 1,
-    where: { id: req.params.id },
-  }).catch(() => {});
+  countDownload(req.params.id);
 
   const fileUrl = app.fileKey ? app.fileUrl || publicUrl(app.fileKey) : null;
   res.json({
