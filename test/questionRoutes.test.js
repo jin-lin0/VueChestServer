@@ -46,7 +46,7 @@ async function withQuestionRouter(run, options = {}) {
   put(paths.superAdmin, {
     adminOnly,
   });
-  put(paths.database, { random: () => "RAND()" });
+  put(paths.database, { random: () => "RAND()", transaction: (work) => work({}) });
   const sources = new Map();
   put(paths.source, {
     findAll: async () => [...sources.values()],
@@ -112,7 +112,15 @@ async function withQuestionRouter(run, options = {}) {
       return { rows: [], count: options.total ?? 1 };
     },
     findAll: async (query) => {
-      if (query.attributes?.includes("sourceUrls")) return questions;
+      if (query.transaction) {
+        assert.equal(query.lock, true);
+        return questions.filter((item) => query.where.id[Op.in].includes(item.id)).map(makeRow);
+      }
+      if (query.attributes?.includes("sourceUrls") || query.attributes?.includes("tags")) return questions;
+      if (query.attributes?.includes("title") && !query.where.id) {
+        calls.sequence.push(query);
+        return questions.map(({ id, title }) => ({ id, title }));
+      }
       if (query.attributes?.includes("title")) return questions.filter((q) => query.where.id[Op.in].includes(q.id));
       if (query.attributes?.includes("id")) {
         calls.sequence.push(query);
@@ -292,6 +300,7 @@ test("加热度要求登录，并发请求各自原子加一", async () => {
     assert.equal(Math.max(...counts), 7);
     assert.equal(calls.increment.length, 2);
     assert.equal(calls.increment[0].field, "heat");
+    assert.equal(calls.increment[0].query.silent, true);
     assert.equal(calls.increment[0].query.where.heat[Op.lt], 2_147_483_647);
 
     const missing = await send(baseUrl, "/api/questions/8/heat", "POST");
@@ -684,4 +693,94 @@ test("手写题范围和搜索条件可叠加，列表与练习顺序一致", as
     ]);
     assert.deepEqual(where, calls.sequence[0].where);
   });
+});
+
+test("答案状态在分页前与关键词、手写范围叠加，列表和练习题序一致", async () => {
+  await withQuestionRouter(async (base, calls) => {
+    for (const [value, op] of [["yes", Op.regexp], ["no", Op.notRegexp]]) {
+      const query = "?keyword=JS&practice=1&answered=" + value;
+      await fetch(base + "/api/questions" + query);
+      await fetch(base + "/api/questions/sequence" + query);
+      const { where } = calls.list.at(-1);
+      assert.deepEqual(where, calls.sequence.at(-1).where);
+      assert.ok(where[Op.or]);
+      const [, answer] = where[Op.and];
+      assert.equal(answer.attribute.args[0].col, "Question.answer");
+      assert.equal(answer.logic[op], "[^[:space:]]");
+    }
+  });
+});
+
+test("管理列表与编辑题序共用多条件筛选、排序，侧栏只取 ID 和标题", async () => {
+  await withQuestionRouter(async (base, calls) => {
+    for (const [sort, first] of [["updated", ["updatedAt", "DESC"]], ["title", ["title", "ASC"]]]) {
+      const query = new URLSearchParams({
+        sort, kind: "text", sources: "yes", training: "untested", followUps: "no",
+        tags: JSON.stringify(["JS", "手写"]), keyword: "async",
+      });
+      const list = await fetch(base + "/api/questions?" + query);
+      assert.equal(list.status, 200);
+      const response = await fetch(base + "/api/questions/sequence?outline=1&" + query);
+      assert.deepEqual(await response.json(), { questions: [{ id: 7, title: "旧标题" }] });
+      const { where, order } = calls.list.at(-1);
+      assert.equal(where[Op.and].length, 6);
+      assert.ok(where[Op.or]);
+      assert.deepEqual(order[0], first);
+      assert.deepEqual(calls.sequence.at(-1), { attributes: ["id", "title"], where, order });
+    }
+    const invalid = await fetch(base + "/api/questions/sequence?tags=bad");
+    assert.equal(invalid.status, 400);
+  });
+});
+
+test("批量编辑按实际变化计数，保留无关标签和来源，跳过重复链接", async () => {
+  const questions = [
+    { id: 1, tags: ["手写", "JS"], sourceUrls: ["https://example.org/"], difficulty: "easy" },
+    { id: 2, tags: ["Vue"], sourceUrls: ["https://example.org/other"], difficulty: "hard" },
+    { id: 3, tags: null },
+  ];
+  await withQuestionRouter(async (base, calls) => {
+    const tags = await send(base, "/api/questions/tags", "GET");
+    assert.deepEqual(new Set(await tags.json()), new Set(["手写", "JS", "Vue"]));
+    const apply = async (action, value, updated) => {
+      calls.update.length = 0;
+      const res = await send(base, "/api/questions/batch-edit", "POST", {
+        ids: [1, 1, 2, 999], action, value,
+      });
+      assert.equal(res.status, 200);
+      assert.deepEqual((await res.json()).data, { requested: 3, updated });
+      return calls.update;
+    };
+    assert.deepEqual(await apply("addTags", [" JS ", "JS"], 1),
+      [{ id: 2, patch: { tags: ["Vue", "JS"] } }]);
+    assert.deepEqual(await apply("removeTags", ["手写"], 1),
+      [{ id: 1, patch: { tags: ["JS"] } }]);
+    assert.deepEqual(await apply("addSource", " https://example.org ", 1),
+      [{ id: 2, patch: { sourceUrls: ["https://example.org/other", "https://example.org"] } }]);
+    assert.deepEqual(await apply("difficulty", "hard", 1),
+      [{ id: 1, patch: { difficulty: "hard" } }]);
+  }, { questions });
+});
+
+test("批量编辑在写入前校验权限、题号、来源、标签与难度", async () => {
+  const path = "/api/questions/batch-edit";
+  await withQuestionRouter(async (base, calls) => {
+    for (const patch of [
+      { action: "difficulty", value: "unknown" }, { action: "addTags", value: [" "] },
+      { action: "addSource", value: "javascript:alert(1)" }, { action: "answer", value: "a" },
+      { ids: [-1] }, { ids: Array(101).fill(1) },
+    ]) {
+      const result = await send(base, path, "POST", {
+        ids: [7], action: "difficulty", value: "hard", ...patch,
+      });
+      assert.equal(result.status, 400);
+    }
+    assert.equal(calls.update.length, 0);
+  });
+  await withQuestionRouter(async (base, calls) => {
+    const result = await send(base, path, "POST", { ids: [7], action: "difficulty", value: "hard" });
+    assert.equal(result.status, 403);
+    assert.equal((await send(base, "/api/questions/tags", "GET")).status, 403);
+    assert.equal(calls.update.length, 0);
+  }, { role: "user" });
 });

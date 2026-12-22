@@ -4,7 +4,7 @@ const Question = require("../models/question");
 const Category = require("../models/category");
 const InterviewSource = require("../models/interviewSource");
 const { groupInterviews, parseSource, validPractice } = require("../utils/interview");
-const { Op } = require("sequelize");
+const { Op, fn, col, literal, where: compare } = require("sequelize");
 const sequelize = require("../config/database");
 const { authMiddleware } = require("../middleware/auth");
 const { adminOnly } = require("../middleware/superAdmin");
@@ -115,7 +115,9 @@ async function withFollowUps(rows) {
   });
 }
 
-function questionFilters({ categoryId, difficulty, keyword, searchScope, practice }) {
+function questionFilters({
+  categoryId, difficulty, keyword, searchScope, practice, kind, training, sources, followUps, tags, answered,
+}) {
   const where = {};
   if (categoryId) where.categoryId = categoryId;
   if (difficulty) where.difficulty = difficulty;
@@ -127,6 +129,43 @@ function questionFilters({ categoryId, difficulty, keyword, searchScope, practic
       ],
     }];
   }
+  const conditions = where[Op.and] ?? [];
+  const field = (name) => col("Question." + name);
+  if (answered === "yes" || answered === "no") {
+    // 空答案也可能只包含空格或换行，与前台 trim 后的展示一致。
+    const operator = answered === "yes" ? Op.regexp : Op.notRegexp;
+    conditions.push(compare(fn("COALESCE", field("answer"), ""), { [operator]: "[^[:space:]]" }));
+  }
+  // 空数组、SQL NULL 和 JSON null 均视为未配置。
+  const hasItems = (name) =>
+    fn("IF", compare(fn("JSON_TYPE", field(name)), "ARRAY"), fn("JSON_LENGTH", field(name)), 0);
+  if (kind === "choice" || kind === "text") {
+    conditions.push(compare(hasItems("options"), kind === "choice" ? { [Op.gt]: 0 } : 0));
+  }
+  if (sources === "yes" || sources === "no") {
+    conditions.push(compare(hasItems("sourceUrls"), sources === "yes" ? { [Op.gt]: 0 } : 0));
+  }
+  if (followUps === "yes" || followUps === "no") {
+    // 与 withFollowUps 一致，已删除的关联题不算追问。
+    const exists = literal("EXISTS (SELECT 1 FROM questions AS linked WHERE JSON_CONTAINS(Question.followUpIds, CAST(linked.id AS JSON)))");
+    conditions.push(compare(exists, followUps === "yes" ? 1 : 0));
+  }
+  if (["yes", "no", "untested"].includes(training)) {
+    const type = fn("COALESCE", fn("JSON_TYPE", field("practice")), "");
+    conditions.push(compare(type, training === "no" ? { [Op.ne]: "OBJECT" } : "OBJECT"));
+    if (training === "untested") {
+      conditions.push(compare(fn("COALESCE", fn("JSON_LENGTH", field("practice"), literal("'$.tests'")), 0), 0));
+    }
+  }
+  if (tags) {
+    let values;
+    try { values = JSON.parse(tags); } catch { /* 无效筛选不能退化为全选 */ }
+    if (!Array.isArray(values) || !values.length || values.some(isBlankText)) {
+      throw Object.assign(new Error("标签筛选无效"), { status: 400 });
+    }
+    conditions.push(compare(fn("JSON_CONTAINS", field("tags"), JSON.stringify(values)), 1));
+  }
+  if (conditions.length) where[Op.and] = conditions;
   if (!keyword) return where;
 
   const matchesKeyword = { [Op.like]: `%${keyword}%` };
@@ -142,7 +181,12 @@ function questionFilters({ categoryId, difficulty, keyword, searchScope, practic
   return where;
 }
 
-const questionOrder = (sort) => (sort === "heat" ? hottestFirst : newestFirst);
+function questionOrder(sort) {
+  if (sort === "heat") return hottestFirst;
+  if (sort === "title") return [["title", "ASC"], ["id", "ASC"]];
+  if (sort === "updated") return [["updatedAt", "DESC"], ...newestFirst];
+  return newestFirst;
+}
 
 /** 分类必须真实存在，避免建出查不到分类的孤儿题目（categoryId 在模型里是 NOT NULL）。 */
 async function categoryExists(categoryId) {
@@ -233,14 +277,21 @@ router.get("/", async (req, res) => {
   });
 });
 
-// 练习开始时记录题目顺序，之后的加热度操作只改变题库排序。
+router.get("/tags", authMiddleware, adminOnly, async (_req, res) => {
+  const rows = await Question.findAll({ attributes: ["tags"], raw: true });
+  const tags = rows.flatMap((row) => row.tags ?? []).filter((tag) => !isBlankText(tag));
+  res.json([...new Set(tags)].sort((a, b) => a.localeCompare(b, "zh-CN")));
+});
+
+// 练习和连续编辑共享相同的顺序，编辑器右栏只额外需要标题。
 router.get("/sequence", async (req, res) => {
+  const outline = req.query.outline === "1";
   const questions = await Question.findAll({
     where: questionFilters(req.query),
     order: questionOrder(req.query.sort),
-    attributes: ["id"],
+    attributes: outline ? ["id", "title"] : ["id"],
   });
-  res.json({ ids: questions.map(({ id }) => id) });
+  res.json(outline ? { questions } : { ids: questions.map(({ id }) => id) });
 });
 
 // 直接从原始链接聚合，无需为旧题回填面经，也不会计入已解除关联的题目。
@@ -321,6 +372,7 @@ router.post("/:id/heat", authMiddleware, async (req, res) => {
   const id = req.params.id;
   if (!isPositiveIntParam(id)) return res.status(404).json({ error: "题目不存在" });
   await Question.increment("heat", {
+    silent: true,
     where: { id, heat: { [Op.lt]: MAX_QUESTION_HEAT } },
   });
   const question = await Question.findByPk(id, { attributes: ["heat"] });
@@ -412,6 +464,60 @@ router.post("/batch-category", authMiddleware, adminOnly, async (req, res) => {
     { where: { id: { [Op.in]: questionIds }, categoryId: { [Op.ne]: categoryId } } },
   );
   res.json({ data: { requested: questionIds.length, moved } });
+});
+
+// 每批锁定当前行并增量合并，避免覆盖题目已有标签或来源。
+router.post("/batch-edit", authMiddleware, adminOnly, async (req, res) => {
+  const { ids, action, value } = req.body ?? {};
+  if (!Array.isArray(ids) || !ids.length || ids.length > MAX_BATCH_IDS ||
+      ids.some((id) => !Number.isSafeInteger(id) || id < 1)) {
+    return res.status(400).json({ error: "请选择有效题目" });
+  }
+  let field;
+  let merge;
+  if (action === "difficulty" && VALID_DIFFICULTIES.includes(value)) {
+    field = "difficulty";
+    merge = () => value;
+  } else if (action === "addTags" || action === "removeTags") {
+    if (!Array.isArray(value) || !value.length || value.some(isBlankText)) {
+      return res.status(400).json({ error: "请输入标签" });
+    }
+    field = "tags";
+    const tags = new Set(value.map((item) => item.trim()));
+    merge = (current) => action === "addTags"
+      ? [...new Set([...current, ...tags])]
+      : current.filter((tag) => !tags.has(tag));
+  } else if (action === "addSource") {
+    const data = { sourceUrls: [value] };
+    if (validateSourceUrls(data) || !data.sourceUrls) {
+      return res.status(400).json({ error: "请输入有效的面试链接" });
+    }
+    field = "sourceUrls";
+    const [source] = data.sourceUrls;
+    const url = new URL(source).href;
+    merge = (current) => current.some((item) => URL.canParse(item) && new URL(item).href === url)
+      ? current : [...current, source];
+  } else {
+    return res.status(400).json({ error: "批量操作无效" });
+  }
+
+  const unique = [...new Set(ids)];
+  const updated = await sequelize.transaction(async (transaction) => {
+    const rows = await Question.findAll({
+      where: { id: { [Op.in]: unique } }, attributes: ["id", field],
+      transaction, lock: true, order: [["id", "ASC"]],
+    });
+    let count = 0;
+    for (const row of rows) {
+      const current = row[field] ?? [];
+      const next = merge(current);
+      if (JSON.stringify(current) === JSON.stringify(next)) continue;
+      await row.update({ [field]: next }, { transaction });
+      count++;
+    }
+    return count;
+  });
+  res.json({ data: { requested: unique.length, updated } });
 });
 
 // 一次请求删除多道题，返回实际删除数量。

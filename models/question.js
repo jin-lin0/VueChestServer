@@ -44,6 +44,7 @@ const Question = sequelize.define(
       type: DataTypes.JSON,
       allowNull: true,
     },
+    updatedAt: { type: DataTypes.DATE(3), allowNull: true },
     heat: {
       type: DataTypes.INTEGER,
       allowNull: false,
@@ -57,7 +58,6 @@ const Question = sequelize.define(
   {
     tableName: "questions",
     timestamps: true,
-    updatedAt: false,
   },
 );
 
