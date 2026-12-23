@@ -444,7 +444,7 @@ async function analyzeOverviewStream(options) {
       },
       {
         role: "user",
-        content: `分析视频《${options.title}》。章节标题可包含原字幕时间戳；关键观点、金句和待办使用列表。\n---\n${prepared.condensed}`,
+        content: `分析视频《${options.title}》。每个章节标题优先引用对应原字幕开头的 [秒数s] 时间戳，保留原文格式，没有时间戳则省略。关键观点、金句和待办使用列表。\n---\n${prepared.condensed}`,
       },
     ],
   });

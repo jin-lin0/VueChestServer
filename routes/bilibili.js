@@ -176,7 +176,13 @@ async function fetchView(bvid, sessdata) {
       duration: 0,
     });
   }
-  return { title: view.data.title, pages };
+  return {
+    title: view.data.title,
+    pages,
+    author: view.data.owner?.name || "",
+    cover: view.data.pic || "",
+    duration: Number(view.data.duration) || 0,
+  };
 }
 
 // 步骤二：提取「单个 cid」的字幕（一条分P的完整流水线）。
@@ -276,8 +282,8 @@ router.post("/info", async (req, res) => {
       .status(400)
       .json({ error: "请输入有效的 B站视频链接（需包含 BV 号）" });
   }
-  const { title, pages } = await fetchView(bvid, resolveSessdata(sessdata));
-  res.json({ success: true, data: { bvid, title, pages } });
+  const info = await fetchView(bvid, resolveSessdata(sessdata));
+  res.json({ success: true, data: { bvid, ...info } });
 });
 
 // 路由2：提取字幕。单P 传 cid；全P 传 all=true

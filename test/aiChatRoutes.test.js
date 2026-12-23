@@ -343,3 +343,56 @@ test(
     );
   },
 );
+
+test(
+  "fork copies a prefix into the owner's new conversation without editing the original",
+  { concurrency: false },
+  async () => {
+    let copied, created, condition;
+    await withAiRouter(
+      {
+        conversation: {
+          findOne: async ({ where }) => {
+            condition = where;
+            return { id: "a", title: "源会话" };
+          },
+          create: async (v) => {
+            created = v;
+          },
+        },
+        message: {
+          findAll: async () => [
+            { id: 7, role: "user", content: "first" },
+            { id: 8, role: "assistant", content: "reply" },
+          ],
+          bulkCreate: async (rows) => {
+            copied = rows;
+          },
+        },
+      },
+      async (base) => {
+        const fork = (through) =>
+          fetch(base + "/api/ai-chat/conversations/a/fork", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ through }),
+          });
+        assert.equal((await fork(42)).status, 404);
+        assert.equal(copied, undefined);
+        const out = await (await fork(8)).json();
+        assert.deepEqual(condition, { id: "a", userId: 1 });
+        assert.equal(created.userId, 1);
+        assert.equal(created.id, out.data.id);
+        assert.notEqual(created.id, "a");
+        assert.deepEqual(
+          copied.map((m) => m.conversationId),
+          [created.id, created.id],
+        );
+        assert.deepEqual(
+          copied.map((m) => m.content),
+          ["first", "reply"],
+        );
+      },
+    );
+  },
+);

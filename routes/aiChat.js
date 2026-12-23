@@ -1,3 +1,4 @@
+const { randomUUID } = require("node:crypto");
 const express = require("express");
 const { Op } = require("sequelize");
 const router = express.Router();
@@ -17,6 +18,9 @@ const {
 const DEFAULT_MAX_TOKENS = 4096;
 const DEFAULT_TEMPERATURE = 0.7;
 
+const acceptsImage = (provider, model) =>
+  provider === "openrouter" && model === "openrouter/free";
+
 router.get("/providers", async (req, res) => {
   const providers = await getConfiguredProviders();
   // 最近失败或被上游换过的模型沉到末尾并标记，避免用户反复选中同一个坏模型。
@@ -30,6 +34,7 @@ router.get("/providers", async (req, res) => {
       ...provider,
       models: rankModelsByHealth(provider.models, now).map((item) => ({
         ...item,
+        image: acceptsImage(provider.id, item.id),
         demoted: demoted.has(String(item.id)),
       })),
     })),
@@ -47,7 +52,6 @@ async function persistTurn(
   model,
   messages,
   assistantContent,
-  options = {},
 ) {
   const userMessages = messages.filter((m) => m.role === "user");
   const lastUser = userMessages[userMessages.length - 1];
@@ -65,17 +69,7 @@ async function persistTurn(
       throw error;
     }
 
-    if (options.replaceFromMessageId) {
-      await AIChatMessage.destroy({
-        where: {
-          conversationId,
-          id: { [Op.gte]: options.replaceFromMessageId },
-        },
-        transaction,
-      });
-    }
-
-    if (conv.title === "新对话" || options.updateTitle) {
+    if (conv.title === "新对话") {
       const raw = lastUser.content || "";
       conv.title = raw.slice(0, 20) + (raw.length > 20 ? "..." : "");
     }
@@ -84,18 +78,10 @@ async function persistTurn(
     // 每轮都刷新会话更新时间，服务端列表才能按最近对话正确排序。
     await conv.save({ transaction });
 
-    let userRow = null;
-    if (options.persistUser !== false) {
-      userRow = await AIChatMessage.create(
-        {
-          conversationId,
-          role: "user",
-          content: lastUser.content,
-          model,
-        },
-        { transaction },
-      );
-    }
+    const userRow = await AIChatMessage.create(
+      { conversationId, role: "user", content: lastUser.content, model },
+      { transaction },
+    );
     const assistantRow = assistantContent
       ? await AIChatMessage.create(
           {
@@ -121,10 +107,7 @@ router.post("/chat", authMiddleware, async (req, res) => {
   const rawId = req.body?.conversationId;
   const conversationId = rawId != null ? String(rawId) : "";
   const { provider, model, messages } = req.body || {};
-  const mode = ["normal", "edit", "regenerate"].includes(req.body?.mode)
-    ? req.body.mode
-    : "normal";
-  const replaceFromMessageId = Number(req.body?.replaceFromMessageId);
+  const image = req.body?.image;
   const requestedMaxTokens = Number(req.body?.maxTokens);
   const requestedTemperature = Number(req.body?.temperature);
 
@@ -158,42 +141,40 @@ router.post("/chat", authMiddleware, async (req, res) => {
     });
   }
 
-  let replacementUpdatesTitle = false;
-  if (mode !== "normal") {
+  const upstreamMessages = messages.map((m) => ({
+    role: m?.role,
+    content: m?.content,
+  }));
+  const last = upstreamMessages.at(-1);
+  if (
+    upstreamMessages.some((m) => typeof m.content !== "string") ||
+    last?.role !== "user" ||
+    Buffer.byteLength(last.content) > 64000
+  ) {
+    return res.status(400).json({
+      success: false,
+      error: "问题或附件内容无效，请缩短后重试",
+      code: "VALIDATION",
+    });
+  }
+  if (image !== undefined) {
     if (
-      !existing ||
-      !Number.isInteger(replaceFromMessageId) ||
-      replaceFromMessageId <= 0
+      !acceptsImage(provider, model) ||
+      typeof image !== "string" ||
+      image.length > 1400000 ||
+      !/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/.test(image)
     ) {
       return res.status(400).json({
         success: false,
-        error: "编辑或重新生成需要有效的原消息",
-        code: "INVALID_REPLACEMENT",
+        error: "模型或图片格式不支持",
+        code: "VALIDATION",
       });
     }
-    const replacementTarget = await AIChatMessage.findOne({
-      where: { id: replaceFromMessageId, conversationId },
-      attributes: ["id", "role"],
-    });
-    const expectedRole = mode === "edit" ? "user" : "assistant";
-    if (!replacementTarget || replacementTarget.role !== expectedRole) {
-      return res.status(400).json({
-        success: false,
-        error:
-          mode === "edit" ? "找不到要编辑的用户消息" : "找不到要重新生成的回答",
-        code: "INVALID_REPLACEMENT",
-      });
-    }
-    if (mode === "edit") {
-      const firstUserMessage = await AIChatMessage.findOne({
-        where: { conversationId, role: "user" },
-        attributes: ["id"],
-        order: [["id", "ASC"]],
-      });
-      replacementUpdatesTitle = firstUserMessage?.id === replaceFromMessageId;
-    }
+    last.content = [
+      { type: "text", text: last.content },
+      { type: "image_url", image_url: { url: image } },
+    ];
   }
-
   let upstream;
   const upstreamController = new AbortController();
   let clientGone = false;
@@ -208,7 +189,7 @@ router.post("/chat", authMiddleware, async (req, res) => {
     const result = await createAIUpstreamRequest({
       providerId: provider,
       model,
-      messages,
+      messages: upstreamMessages,
       maxTokens: Number.isFinite(requestedMaxTokens)
         ? Math.min(8192, Math.max(64, requestedMaxTokens))
         : DEFAULT_MAX_TOKENS,
@@ -285,11 +266,6 @@ router.post("/chat", authMiddleware, async (req, res) => {
         resolvedModel,
         messages,
         fullAssistant,
-        {
-          replaceFromMessageId: mode === "normal" ? null : replaceFromMessageId,
-          persistUser: mode !== "regenerate",
-          updateTitle: replacementUpdatesTitle,
-        },
       );
       if (!clientGone) writePayload({ persisted });
     } else if (!clientGone && !streamFailure) {
@@ -332,7 +308,29 @@ router.get("/conversations", authMiddleware, async (req, res) => {
     .trim()
     .slice(0, 60);
   const where = { userId: req.user.id };
-  if (query) where.title = { [Op.like]: `%${query}%` };
+  if (query) {
+    const matches = await AIChatMessage.findAll({
+      attributes: ["conversationId"],
+      include: [
+        {
+          association: "conversation",
+          attributes: [],
+          required: true,
+          where: { userId: req.user.id },
+        },
+      ],
+      where: {
+        content: { [Op.like]: "%" + query + "%" },
+        role: { [Op.ne]: "system" },
+      },
+      group: ["conversationId"],
+      raw: true,
+    });
+    where[Op.or] = [
+      { title: { [Op.like]: "%" + query + "%" } },
+      { id: { [Op.in]: matches.map((row) => row.conversationId) } },
+    ];
+  }
 
   const { rows, count } = await AIChatConversation.findAndCountAll({
     where,
@@ -359,6 +357,52 @@ router.get("/conversations", authMiddleware, async (req, res) => {
       hasMore: page * limit < count,
     },
   });
+});
+
+// 只复制当前账户的原始消息，分支和原会话独立保存。
+router.post("/conversations/:id/fork", authMiddleware, async (req, res) => {
+  const source = await AIChatConversation.findOne({
+    where: { id: req.params.id, userId: req.user.id },
+  });
+  if (!source)
+    return res.status(404).json({ success: false, error: "会话不存在" });
+  const through = req.body?.through;
+  if (!Number.isSafeInteger(through) || through < 1)
+    return res.status(400).json({ success: false, error: "分支位置无效" });
+  const prefix = await AIChatMessage.findAll({
+    where: {
+      conversationId: source.id,
+      id: { [Op.lte]: through },
+      role: { [Op.ne]: "system" },
+    },
+    order: [["id", "ASC"]],
+  });
+  if (prefix.at(-1)?.id !== through)
+    return res.status(404).json({ success: false, error: "消息不存在" });
+  const id = randomUUID();
+  const title = ("分支 · " + source.title).slice(0, 120);
+  await AIChatConversation.sequelize.transaction(async (transaction) => {
+    await AIChatConversation.create(
+      {
+        id,
+        userId: req.user.id,
+        title,
+        model: source.model,
+        provider: source.provider,
+      },
+      { transaction },
+    );
+    await AIChatMessage.bulkCreate(
+      prefix.map(({ role, content, model }) => ({
+        conversationId: id,
+        role,
+        content,
+        model,
+      })),
+      { transaction },
+    );
+  });
+  res.json({ success: true, data: { id, title } });
 });
 
 router.put("/conversations/:id", authMiddleware, async (req, res) => {

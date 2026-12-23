@@ -33,4 +33,10 @@ const AIChatMessage = sequelize.define(
   },
 );
 
+AIChatMessage.belongsTo(require("./aiChatConversation"), {
+  as: "conversation",
+  foreignKey: "conversationId",
+  constraints: false,
+});
+
 module.exports = AIChatMessage;
