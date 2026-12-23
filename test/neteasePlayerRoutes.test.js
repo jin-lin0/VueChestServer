@@ -271,6 +271,23 @@ test("song/stream 302 跳转到 https 的 CDN 直链", async () => {
   );
 });
 
+test("song/source 提前解析同一播放地址，只返回直链，禁用签名缓存", async () => {
+  await withNeteaseRouter(
+    () => ({ body: { data: [{ url: "http://cdn.test/next.mp3?token=1", extra: "private" }] } }),
+    async ({ base, last, count }) => {
+      const response = await getRedirect(base, "/api/netease/song/source?id=123");
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.deepEqual(await response.json(), { url: "https://cdn.test/next.mp3?token=1" });
+      assert.equal(last("song_url").params.cookie.MUSIC_U, "test-music-u");
+      assert.equal(last("song_url").params.br, 320000);
+      assert.equal((await get(base, "/api/netease/song/source?id=abc")).status, 400);
+      assert.equal(count("song_url"), 1);
+    },
+    { NETEASE_COOKIE: "MUSIC_U=test-music-u" },
+  );
+});
+
 test("song/stream 不缓存：签名直链带时效，每次都要重新取", async () => {
   await withNeteaseRouter(
     (_name, params, nth) => ({ body: { data: [{ url: `http://cdn.test/${params.id}?token=${nth}` }] } }),

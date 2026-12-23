@@ -390,13 +390,13 @@ async function resolveSongUrl(id, bitrate) {
   return toHttps(fallback || track?.url);
 }
 
-/** 播放器走 CDN 直链，音游由此服务读取字节供 Web Audio 解码。 */
-async function serveSong(req, res, next, sendAudio) {
+/** 播放器可提前解析下一首的 CDN 地址，音游由此服务读取字节供 Web Audio 解码。 */
+async function serveSong(req, res, next, mode) {
   const { id, br = 320000 } = req.query;
   if (!id) {
     return res.status(400).json({ error: "歌曲ID不能为空" });
   }
-  if (sendAudio && (typeof id !== "string" || !/^\d+$/.test(id))) {
+  if (mode !== "stream" && (typeof id !== "string" || !/^\d+$/.test(id))) {
     return res.status(400).json({ error: "歌曲ID无效" });
   }
   let url;
@@ -415,7 +415,8 @@ async function serveSong(req, res, next, sendAudio) {
     // 上游确实会回 url: null（如付费歌曲无播放权限），此时给 404 而不是重定向到空地址。
     return res.status(404).json({ error: "该歌曲暂无可用播放地址", code: "SONG_URL_UNAVAILABLE" });
   }
-  if (sendAudio) return streamSongAudio(url, res, next);
+  if (mode === "audio") return streamSongAudio(url, res, next);
+  if (mode === "source") return res.set("Cache-Control", "no-store").json({ url });
   res.redirect(302, url);
 }
 
@@ -468,7 +469,8 @@ async function streamSongAudio(url, res, next) {
   }
 }
 
-router.get("/song/stream", (req, res, next) => serveSong(req, res, next, false));
-router.get("/song/audio", (req, res, next) => serveSong(req, res, next, true));
+router.get("/song/stream", (req, res, next) => serveSong(req, res, next, "stream"));
+router.get("/song/source", (req, res, next) => serveSong(req, res, next, "source"));
+router.get("/song/audio", (req, res, next) => serveSong(req, res, next, "audio"));
 
 module.exports = router;
