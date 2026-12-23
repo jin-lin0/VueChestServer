@@ -75,6 +75,15 @@ test("workspace config preserves emoji and spacing in the name", () => {
 
 test("工作区外观只同步有效的展示参数，过滤图片内容和未知字段", () => {
   const config = sanitizeWorkspaceConfig({
+    preferences: {
+      layout: "list",
+      cardDensity: "compact",
+      columns: 5,
+      showAppDescriptions: false,
+      showRecent: true,
+      showWorkspaceBar: false,
+      theme: "dark",
+    },
     background: { preset: "solid", color: "#a1B2c3", opacity: 20, intensity: 105 },
     workspaces: [
       {
@@ -83,6 +92,7 @@ test("工作区外观只同步有效的展示参数，过滤图片内容和未�
         items: [],
         appearance: {
           icon: "book",
+          useGlobalLayout: false,
           color: "teal",
           layout: "icons",
           columns: 5,
@@ -91,7 +101,9 @@ test("工作区外观只同步有效的展示参数，过滤图片内容和未�
           showAppDescriptions: false,
           background: {
             preset: "photo",
-            blur: 3,
+            blur: 3.24,
+            intensity: 67.5,
+            opacity: 89.7,
             position: "top",
             url: "private",
             data: "private",
@@ -108,6 +120,13 @@ test("工作区外观只同步有效的展示参数，过滤图片内容和未�
       },
     ],
   });
+  assert.deepEqual(config.preferences, {
+    layout: "list",
+    cardDensity: "compact",
+    columns: 5,
+    showAppDescriptions: false,
+    showRecent: true,
+  });
   assert.deepEqual(config.background, {
     preset: "solid",
     color: "#a1B2c3",
@@ -116,13 +135,14 @@ test("工作区外观只同步有效的展示参数，过滤图片内容和未�
   });
   assert.deepEqual(config.workspaces[0].appearance, {
     icon: "book",
+    useGlobalLayout: false,
     color: "teal",
     layout: "icons",
     columns: 5,
     cardDensity: "compact",
     showRecent: true,
     showAppDescriptions: false,
-    background: { preset: "photo", blur: 3, position: "top" },
+    background: { preset: "photo", blur: 3.2, intensity: 67.5, opacity: 89.7, position: "top" },
   });
   assert.equal(config.workspaces[1].appearance, undefined);
   const shared = sanitizeAppearance(config.workspaces[0].appearance, { shared: true });

@@ -15,6 +15,8 @@ router.get("/", async (req, res) => {
   const result = await listNotifications(req.user.id, {
     page: req.query.page,
     limit: req.query.limit,
+    category: req.query.category,
+    offset: req.query.offset,
     unreadOnly: req.query.unread === "true" || req.query.unreadOnly === "true",
   });
   res.json({ success: true, data: result.items, pagination: result.pagination });

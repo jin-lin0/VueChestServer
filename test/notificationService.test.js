@@ -77,3 +77,26 @@ test("clampPage / clampLimit 夹住越界分页参数", () => {
   assert.equal(clampPage(["-1"]), 1);
   assert.equal(clampLimit(["7"]), 7);
 });
+
+test("通知分类与未读筛选共同作用，删除后的偏移量按可见条数计算", async (t) => {
+  const Notification = require("../models/notification");
+  const { Op } = require("sequelize");
+  const { listNotifications } = require("../services/notificationService");
+  const find = t.mock.method(Notification, "findAndCountAll", async () => ({
+    count: 40,
+    rows: [],
+  }));
+  const result = await listNotifications(7, {
+    category: "comment", unreadOnly: true, page: 2, offset: "19",
+  });
+  const query = find.mock.calls[0].arguments[0];
+  assert.deepEqual(query.where, {
+    userId: 7,
+    readAt: null,
+    type: { [Op.in]: ["market.comment.created", "market.comment.reply"] },
+  });
+  assert.equal(query.offset, 19);
+  assert.equal(result.pagination.hasMore, true);
+  await listNotifications(7, { category: "unknown" });
+  assert.deepEqual(find.mock.calls[1].arguments[0].where, { userId: 7 });
+});

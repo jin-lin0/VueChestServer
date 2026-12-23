@@ -33,10 +33,23 @@ const clampPage = (value) => toBoundedInt(value, { fallback: 1, max: MAX_PAGE })
 const clampLimit = (value) =>
   toBoundedInt(value, { fallback: DEFAULT_PAGE_SIZE, max: MAX_PAGE_SIZE });
 
+const notificationTypes = new Map([
+  ["review", ["market.review.approved", "market.review.rejected"]],
+  ["comment", ["market.comment.created", "market.comment.reply"]],
+  ["report", ["market.report.created", "market.report.resolved"]],
+]);
+
 async function listNotifications(userId, options = {}) {
   const page = clampPage(options.page);
   const limit = clampLimit(options.limit);
+  // 删除或标为已读会使列表前移，后续分页以客户端已展示的条数为准。
+  const offset = toBoundedInt(options.offset, {
+    fallback: (page - 1) * limit,
+    max: MAX_PAGE * limit,
+  });
   const where = { userId };
+  const types = notificationTypes.get(options.category);
+  if (types) where.type = { [Op.in]: types };
   if (options.unreadOnly) where.readAt = null;
 
   const { rows, count } = await Notification.findAndCountAll({
@@ -46,12 +59,12 @@ async function listNotifications(userId, options = {}) {
       ["id", "DESC"],
     ],
     limit,
-    offset: (page - 1) * limit,
+    offset,
   });
 
   return {
     items: rows.map(serializeNotification),
-    pagination: { page, limit, total: count, hasMore: page * limit < count },
+    pagination: { page, limit, total: count, hasMore: offset + limit < count },
   };
 }
 
