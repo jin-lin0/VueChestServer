@@ -58,6 +58,7 @@ function matches(row, where) {
         if (op === Op.like && !likeMatcher(arg).test(String(value))) return false;
         if (op === Op.notLike && likeMatcher(arg).test(String(value))) return false;
         if (op === Op.ne && value === arg) return false;
+        if (op === Op.in && !arg.includes(value)) return false;
       }
       continue;
     }
@@ -150,15 +151,19 @@ async function withRouter(run) {
   const executed = [];
   const toggled = [];
   const globalStates = [];
+  const listReads = [];
+  const stateRows = [
+    {
+      id: "1:workbuddy-cn",
+      lastCompletedDate: "2026-11-08",
+      leaseUntil: null,
+    },
+  ];
 
   const State = {
-    async findByPk(id) {
-      if (id !== "1:workbuddy-cn") return null;
-      return {
-        id,
-        lastCompletedDate: "2026-11-08",
-        leaseUntil: null,
-      };
+    async findAll({ where, attributes }) {
+      listReads.push({ type: "states", where, attributes });
+      return stateRows.filter((row) => matches(row, where));
     },
     async findOrCreate({ where, defaults }) {
       const created = { id: where.id, ...defaults };
@@ -180,14 +185,27 @@ async function withRouter(run) {
       runRows.unshift(row);
       return row;
     },
-    async findOne({ where }) {
-      return sortRuns(runRows.filter((row) => matches(row, where)))[0] || null;
-    },
-    async findAll({ where, limit, offset }) {
-      return sortRuns(runRows.filter((row) => matches(row, where))).slice(
-        offset,
-        offset + limit,
-      );
+    async findAll({ where, limit, offset, group, attributes }) {
+      const rows = sortRuns(runRows.filter((row) => matches(row, where)));
+      if (group) {
+        listReads.push({ type: "groups", group, attributes });
+        const groups = new Map();
+        for (const row of rows) {
+          const current = groups.get(row.job) || {
+            job: row.job, latestId: row.id, completedId: null, failedId: null,
+          };
+          if (!row.success) current.failedId ??= row.id;
+          else if (!/^(pending|inactive|skipped): /.test(row.detail))
+            current.completedId ??= row.id;
+          groups.set(row.job, current);
+        }
+        return [...groups.values()];
+      }
+      if (limit === undefined) {
+        listReads.push({ type: "runs", where });
+        return rows;
+      }
+      return rows.slice(offset, offset + limit);
     },
     async count({ where }) {
       return runRows.filter((row) => matches(row, where)).length;
@@ -317,6 +335,8 @@ async function withRouter(run) {
           },
         }),
       runRows,
+      stateRows,
+      listReads,
       configurations,
       cleared,
       executed,
@@ -380,6 +400,48 @@ test("任务列表只返回状态与字段元数据，不泄露凭据", async ()
     assert.equal(travel.credentialSource, task.id);
     assert.equal(travel.todayCompleted, false);
     assert.deepEqual(travel.credentialFields, []);
+  });
+});
+
+test("九个任务只查三批，复用凭据状态，按归属与任务挑选记录", async () => {
+  await withRouter(async ({ request, runRows, stateRows, listReads }) => {
+    Object.assign(stateRows[0], { enabled: false, leaseUntil: new Date(Date.now() + 60000) });
+    stateRows.push({ id: "2:apifuli", enabled: true });
+    for (const [i, detail] of [null, "inactive: 暂停", "skipped: 跳过", "pending: 进行中"].entries()) {
+      runRows.push({
+        id: 11 + i,
+        job: "daily:apifuli",
+        ownerId: 1,
+        success: true,
+        detail,
+        createdAt: `2026-11-0${i + 1}T00:00:00.000Z`,
+      });
+    }
+    runRows.push({ id: 15, job: "daily:apifuli", ownerId: 2, success: false, detail: "其他账号" });
+    const { data } = await (await request("/admin/tasks")).json();
+    assert.equal(data.items.length, 9);
+    assert.deepEqual(listReads.map((read) => read.type), ["states", "groups", "runs"]);
+    assert.deepEqual(listReads[0].attributes, ["id", "enabled", "lastCompletedDate", "leaseUntil"]);
+    assert.equal(new Set(listReads[0].where.id[Op.in]).size, data.items.length);
+    assert.deepEqual(listReads[1].group, ["job"]);
+    assert.deepEqual(listReads[2].where.id[Op.in].sort((a, b) => a - b), [1, 6, 11, 14]);
+    const travel = data.items.find((item) => item.id === "workbuddy-travel");
+    assert.equal(travel.running, true);
+    assert.equal(travel.enabled, false);
+    const fuli = data.items.find((item) => item.id === "apifuli");
+    assert.equal(fuli.configured, false);
+    assert.equal(fuli.lastRun.id, 14);
+    assert.equal(fuli.lastFailureAt, null);
+    assert.equal(fuli.lastSuccessAt, "2026-11-01T00:00:00.000Z");
+  });
+});
+
+test("没有日志时只读状态和分组，不回查空主键集", async () => {
+  await withRouter(async ({ request, runRows, listReads }) => {
+    runRows.length = 0;
+    const { data } = await (await request("/admin/tasks")).json();
+    assert.deepEqual(listReads.map((read) => read.type), ["states", "groups"]);
+    assert.ok(data.items.every((item) => item.lastRun === null && item.lastSuccessAt === null && item.lastFailureAt === null));
   });
 });
 

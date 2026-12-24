@@ -1,5 +1,5 @@
 const express = require("express");
-const { Op } = require("sequelize");
+const { Op, literal } = require("sequelize");
 const State = require("../models/dailyTaskState");
 const Run = require("../models/cronRun");
 const cronAuth = require("../middleware/cronAuth");
@@ -85,6 +85,7 @@ router.post("/report", cronAuth, async (req, res) => {
 });
 
 const SKIPPED_STATUSES = ["inactive", "skipped"];
+const INCOMPLETE_STATUSES = ["pending", ...SKIPPED_STATUSES];
 
 function serializeRun(row) {
   if (!row) return null;
@@ -118,7 +119,7 @@ function resultFilter(result) {
       [Op.or]: [
         { detail: null },
         {
-          [Op.and]: ["pending", ...SKIPPED_STATUSES].map((key) => ({
+          [Op.and]: INCOMPLETE_STATUSES.map((key) => ({
             detail: { [Op.notLike]: `${key}: %` },
           })),
         },
@@ -274,69 +275,110 @@ router.post("/admin/login/lobsterai", authMiddleware, superAdminOnly, async (req
   }
 });
 
+// 与 resultFilter("completed") 共用未完成状态。SQL 片段只来自固定状态名。
+const completedDetail = INCOMPLETE_STATUSES.map(
+  (status) => `detail NOT LIKE '${status}: %'`,
+).join(" AND ");
+
+// 按原先的 id 倒序语义挑选三条记录，只回查这些主键，不加载全量历史日志。
+async function loadTaskRuns(ownerId) {
+  const scope = {
+    [Op.or]: [
+      { ownerId, job: { [Op.in]: tasks.map((task) => executionJob(task.id)) } },
+      { job: { [Op.in]: globalTaskIds.map(executionJob) } },
+    ],
+  };
+  const groups = await Run.findAll({
+    where: scope,
+    attributes: [
+      "job",
+      [literal("MAX(id)"), "latestId"],
+      [
+        literal(
+          `MAX(CASE WHEN success = 1 AND (detail IS NULL OR (${completedDetail})) THEN id END)`,
+        ),
+        "completedId",
+      ],
+      [literal("MAX(CASE WHEN success = 0 THEN id END)"), "failedId"],
+    ],
+    group: ["job"],
+    raw: true,
+  });
+  if (!groups.length) return new Map();
+  const ids = new Set();
+  for (const { latestId, completedId, failedId } of groups) {
+    ids.add(latestId);
+    if (completedId != null) ids.add(completedId);
+    if (failedId != null) ids.add(failedId);
+  }
+  const rows = await Run.findAll({
+    where: { id: { [Op.in]: [...ids] } },
+    attributes: ["id", "ownerId", "success", "durationMs", "detail", "createdAt"],
+  });
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return new Map(
+    groups.map(({ job, latestId, completedId, failedId }) => [
+      job,
+      {
+        lastRun: byId.get(latestId),
+        lastSuccess: byId.get(completedId),
+        lastFailure: byId.get(failedId),
+      },
+    ]),
+  );
+}
+
 router.get("/admin/tasks", authMiddleware, superAdminOnly, async (req, res) => {
   const ownerId = req.user.id;
-  const items = await Promise.all(
-    registry.map(async (task) => {
-      const job = executionJob(task.id);
-      // 全局任务的结果没有归属超管（cron 触发时不存在 owner），只按 job 查。
-      const global = task.requiresCredentials === false;
-      const runWhere = global ? { job } : { job, ownerId };
-      const [state, lastRun, lastSuccess, lastFailure, source] =
-        await Promise.all([
-          State.findByPk(accountId(ownerId, task.id), {
-            attributes: ["id", "enabled", "lastCompletedDate", "leaseUntil"],
-          }),
-          Run.findOne({ where: runWhere, order: [["id", "DESC"]] }),
-          Run.findOne({
-            where: { ...runWhere, ...resultFilter("completed") },
-            order: [["id", "DESC"]],
-          }),
-          Run.findOne({
-            where: { ...runWhere, success: false },
-            order: [["id", "DESC"]],
-          }),
-          task.credentialSource
-            ? State.findByPk(accountId(ownerId, task.credentialSource), {
-                attributes: ["id", "enabled", "leaseUntil"],
-              })
-            : null,
-        ]);
-      const today = dayKey(Date.now(), task.timeZone);
-      const latest = serializeRun(lastRun);
-      const ranToday = !!latest && dayKey(latest.createdAt, task.timeZone) === today;
-      const configured = global || !!(task.credentialSource ? source : state);
-      // 全局任务没有 lastCompletedDate：以最近一次成功记录的业务日期判断今日是否已执行。
-      const todayCompleted = global
-        ? ranToday && latest.success && latest.status !== "skipped"
-        : configured && state?.lastCompletedDate === today;
-      return {
-        ...taskMeta(task),
-        ...(task.id === "lobsterai" && { localLogin: canLoginLocally(req) }),
-        ...scheduleMeta(task, today),
-        ranToday,
-        ownerId,
-        configured,
-        enabled: state?.enabled ?? source?.enabled ?? true,
-        running: !!(
-          (state?.leaseUntil &&
-            new Date(state.leaseUntil).getTime() > Date.now()) ||
-          (source?.leaseUntil &&
-            new Date(source.leaseUntil).getTime() > Date.now())
-        ),
-        pending: configured && !todayCompleted && ranToday && latest.pending,
-        todayCompleted,
-        lastCompletedDate: global
-          ? todayCompleted
-            ? today
-            : null
-          : state?.lastCompletedDate || null,
-        lastRun: latest,
-        lastSuccessAt: lastSuccess?.createdAt || null,
-        lastFailureAt: lastFailure?.createdAt || null,
-      };
-    }),
-  );
+  // Vercel 每个实例只有一个连接。按批次串行读取，避免按站点并发申请连接。
+  const rows = await State.findAll({
+    where: { id: { [Op.in]: registry.map((task) => accountId(ownerId, task.id)) } },
+    attributes: ["id", "enabled", "lastCompletedDate", "leaseUntil"],
+  });
+  const states = new Map(rows.map((row) => [row.id, row]));
+  const runs = await loadTaskRuns(ownerId);
+  const now = Date.now();
+  const items = registry.map((task) => {
+    const global = task.requiresCredentials === false;
+    const state = states.get(accountId(ownerId, task.id));
+    const source = task.credentialSource
+      ? states.get(accountId(ownerId, task.credentialSource))
+      : null;
+    const { lastRun, lastSuccess, lastFailure } = runs.get(executionJob(task.id)) || {};
+    const today = dayKey(now, task.timeZone);
+    const latest = serializeRun(lastRun);
+    const ranToday = !!latest && dayKey(latest.createdAt, task.timeZone) === today;
+    const configured = global || !!(task.credentialSource ? source : state);
+    // 全局任务没有 lastCompletedDate：以最近一次成功记录的业务日期判断今日是否已执行。
+    const todayCompleted = global
+      ? ranToday && latest.success && latest.status !== "skipped"
+      : configured && state?.lastCompletedDate === today;
+    return {
+      ...taskMeta(task),
+      ...(task.id === "lobsterai" && { localLogin: canLoginLocally(req) }),
+      ...scheduleMeta(task, today),
+      ranToday,
+      ownerId,
+      configured,
+      enabled: state?.enabled ?? source?.enabled ?? true,
+      running: !!(
+        (state?.leaseUntil &&
+          new Date(state.leaseUntil).getTime() > now) ||
+        (source?.leaseUntil &&
+          new Date(source.leaseUntil).getTime() > now)
+      ),
+      pending: configured && !todayCompleted && ranToday && latest.pending,
+      todayCompleted,
+      lastCompletedDate: global
+        ? todayCompleted
+          ? today
+          : null
+        : state?.lastCompletedDate || null,
+      lastRun: latest,
+      lastSuccessAt: lastSuccess?.createdAt || null,
+      lastFailureAt: lastFailure?.createdAt || null,
+    };
+  });
   res.json({ success: true, data: { items } });
 });
 
