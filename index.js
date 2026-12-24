@@ -1,6 +1,7 @@
 const express = require("express");
 const cors = require("cors");
 const { responseCompression } = require("./middleware/responseCompression");
+const { requestTiming } = require("./middleware/requestTiming");
 const { errorHandler } = require("./middleware/errorHandler");
 require("dotenv").config();
 const sequelize = require("./config/database");
@@ -25,6 +26,7 @@ app.use(express.json({ limit: "2mb" }));
 // 访问统计（记录所有 API 请求）
 const visitLogger = require("./middleware/visitLogger");
 app.use(visitLogger);
+app.use(requestTiming(sequelize));
 
 // 测试路由
 app.get("/", (req, res) => {

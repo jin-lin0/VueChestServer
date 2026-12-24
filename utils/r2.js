@@ -1,11 +1,3 @@
-const {
-  S3Client,
-  PutObjectCommand,
-  HeadObjectCommand,
-  DeleteObjectCommand,
-} = require("@aws-sdk/client-s3");
-const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
-
 const BUCKET = process.env.R2_BUCKET_NAME || "vuechest";
 const PUBLIC_URL = (
   process.env.R2_PUBLIC_URL || "https://files.020201.xyz"
@@ -18,6 +10,7 @@ function getClient() {
   if (!R2_ACCOUNT_ID || !R2_ACCESS_KEY_ID || !R2_SECRET_ACCESS_KEY) {
     throw new Error("R2 环境变量未完整配置");
   }
+  const { S3Client } = require("@aws-sdk/client-s3");
   client = new S3Client({
     region: "auto",
     endpoint: `https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
@@ -43,6 +36,8 @@ function publicUrl(key) {
 }
 
 async function createUploadUrl(key, contentType, metadata) {
+  const { PutObjectCommand } = require("@aws-sdk/client-s3");
+  const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
   const command = new PutObjectCommand({
     Bucket: BUCKET,
     Key: key,
@@ -63,10 +58,12 @@ async function createUploadUrl(key, contentType, metadata) {
 }
 
 async function headObject(key) {
+  const { HeadObjectCommand } = require("@aws-sdk/client-s3");
   return getClient().send(new HeadObjectCommand({ Bucket: BUCKET, Key: key }));
 }
 
 async function deleteObject(key) {
+  const { DeleteObjectCommand } = require("@aws-sdk/client-s3");
   return getClient().send(
     new DeleteObjectCommand({ Bucket: BUCKET, Key: key }),
   );

@@ -2,7 +2,6 @@ const express = require("express");
 const { Readable } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const router = express.Router();
-const NeteaseCloudMusicApi = require("NeteaseCloudMusicApi");
 const { createIpRateLimit } = require("../middleware/rateLimit");
 const { createTtlCache } = require("../utils/ttlCache");
 
@@ -107,6 +106,8 @@ function normalizeHttpsDeep(value) {
 
 /** 调上游，返回它原本的 body。 */
 async function callUpstream(name, params) {
+  // SDK 首次加载会引入几百个模块，其他路由冷启动时无需付出这部分开销。
+  const NeteaseCloudMusicApi = require("NeteaseCloudMusicApi");
   const result = await NeteaseCloudMusicApi[name](params);
   return result.body;
 }

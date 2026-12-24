@@ -7,7 +7,6 @@ const DocumentCollection = require("../models/documentCollection");
 const { Document } = require("../models/document");
 const DocumentFolder = require("../models/documentFolder");
 const User = require("../models/user");
-const UserSession = require("../models/userSession");
 const docs = require("../routes/docs");
 const sequelize = require("../config/database");
 
@@ -98,10 +97,7 @@ test("document endpoints enforce visibility and persist admin Markdown edits", a
     id,
     isActive: true,
     role: roles[id],
-  }));
-  t.mock.method(UserSession, "findOne", async () => ({
-    expiresAt: new Date(Date.now() + 60_000),
-    lastActiveAt: new Date(),
+    sessions: [{ id: "session", expiresAt: new Date(Date.now() + 60_000), lastActiveAt: new Date() }],
   }));
   t.mock.method(DocumentFolder, "findAll", async ({ where }) =>
     folders

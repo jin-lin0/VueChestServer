@@ -68,10 +68,6 @@ async function listNotifications(userId, options = {}) {
   };
 }
 
-async function unreadCount(userId) {
-  return Notification.count({ where: { userId, readAt: null } });
-}
-
 /** ids 为空数组时视为「不做任何事」，避免误把全部通知标记已读。 */
 async function markRead(userId, ids) {
   const list = (Array.isArray(ids) ? ids : [])
@@ -143,7 +139,6 @@ module.exports = {
   clampLimit,
   safeNotify,
   listNotifications,
-  unreadCount,
   markRead,
   markAllRead,
   removeNotification,

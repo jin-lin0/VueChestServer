@@ -1,20 +1,11 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const express = require("express");
-const { Op } = require("sequelize");
+const { QueryTypes } = require("sequelize");
 
 test("仪表盘汇总 UTC 日统计、缺日补零、地域排行和待办，并限制管理员访问", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-01T01:30:00Z") });
-  const createdSince = [];
   const queries = [];
-  const pendingFilters = [];
-  const content = (total, today) => ({
-    count: async (options) => {
-      if (!options) return total;
-      createdSince.push(options.where.createdAt[Op.gte].toISOString());
-      return today;
-    },
-  });
   const queryMocks = {
     "../middleware/auth": {
       authMiddleware: (req, res, next) => {
@@ -23,36 +14,31 @@ test("仪表盘汇总 UTC 日统计、缺日补零、地域排行和待办，并
         next();
       },
     },
-    "../models/marketApp": content(35, 2),
-    "../models/question": content(280, 4),
-    "../models/category": { count: async () => 8 },
-    "../models/marketAppVersion": {
-      count: async ({ where }) => {
-        pendingFilters.push(where);
-        return 3;
-      },
-    },
-    "../models/appReport": {
-      count: async ({ where }) => {
-        pendingFilters.push(where);
-        return 1;
-      },
-    },
-    "../models/visitLog": {
-      sum: async () => "1532",
-      findAll: async (options) => {
-        queries.push(options);
-        if (options.group[0] === "date") {
-          assert.deepEqual(options.where.date[Op.between], ["2026-11-02", "2026-12-01"]);
-          return [
-            { date: "2026-11-02", total: "19" },
-            { date: new Date("2026-12-01T00:00:00Z"), total: "13" },
-          ];
+    "../config/database": {
+      async query(sql, options) {
+        queries.push(sql);
+        assert.equal(options.type, QueryTypes.SELECT);
+        if (options.plain) {
+          assert.equal(options.replacements.today.toISOString(), "2026-12-01T00:00:00.000Z");
+          assert.match(sql, /reviewStatus = 'pending'/);
+          assert.match(sql, /status = 'open'/);
+          assert.equal(sql.match(/createdAt >= :today/g).length, 2);
+          return {
+            totalApps: "35", todayNewApps: "2", totalQuestions: "280", todayNewQuestions: 4,
+            totalCategories: 8, pendingVersions: "3", openReports: 1, totalVisits: "1532",
+          };
         }
-        const [dimension] = options.group;
-        assert.equal(options.where[dimension][Op.ne], "");
-        assert.equal(options.limit, 6);
-        return [{ [dimension]: dimension === "country" ? "中国" : "上海", total: "100" }];
+        assert.deepEqual(options.replacements, { from: "2026-11-02", to: "2026-12-01" });
+        assert.equal(sql.match(/LIMIT 6/g).length, 2);
+        for (const key of ["city", "country"]) {
+          assert.ok(sql.includes(`WHERE ${key} <> '' GROUP BY ${key}`));
+        }
+        return [
+          { kind: "day", label: "2026-11-02", total: "19" },
+          { kind: "day", label: "2026-12-01", total: "13" },
+          { kind: "countries", label: "中国", total: "100" },
+          { kind: "cities", label: "上海", total: "100" },
+        ];
       },
     },
   };
@@ -70,7 +56,10 @@ test("仪表盘汇总 UTC 日统计、缺日补零、地域排行和待办，并
   const app = express();
   const route = require.resolve("../routes/stats");
   app.use("/api/stats", require(route));
-  t.after(() => delete require.cache[route]);
+  t.after(() => {
+    delete require.cache[route];
+    delete require.cache[require.resolve("../services/adminStats")];
+  });
 
   const server = app.listen(0, "127.0.0.1");
   t.after(() => new Promise((resolve) => server.close(resolve)));
@@ -95,8 +84,6 @@ test("仪表盘汇总 UTC 日统计、缺日补零、地域排行和待办，并
     todayVisits: 13,
     totalVisits: 1532,
   });
-  assert.deepEqual(createdSince, ["2026-12-01T00:00:00.000Z", "2026-12-01T00:00:00.000Z"]);
-  assert.deepEqual(pendingFilters, [{ reviewStatus: "pending" }, { status: "open" }]);
   assert.equal(visitTrend.length, 30);
   assert.deepEqual(visitTrend.slice(0, 2), [
     { date: "2026-11-02", count: 19 },
@@ -107,5 +94,20 @@ test("仪表盘汇总 UTC 日统计、缺日补零、地域排行和待办，并
     countries: [{ name: "中国", total: 100 }],
     cities: [{ name: "上海", total: 100 }],
   });
-  assert.equal(queries.length, 3);
+  assert.equal(queries.length, 2);
+});
+
+test("市场后台一次读出应用总数、待审核和未处理举报", async (t) => {
+  const db = require("../config/database");
+  const { marketCounts } = require("../services/adminStats");
+  const query = t.mock.method(db, "query", async (sql, options) => {
+    assert.equal(options.type, QueryTypes.SELECT);
+    assert.equal(options.plain, true);
+    assert.match(sql, /FROM market_apps/);
+    assert.match(sql, /market_app_versions WHERE reviewStatus = 'pending'/);
+    assert.match(sql, /app_reports WHERE status = 'open'/);
+    return { totalApps: "10", pendingVersions: "3", openReports: "0" };
+  });
+  assert.deepEqual(await marketCounts(), { catalog: 10, reviews: 3, reports: 0 });
+  assert.equal(query.mock.callCount(), 1);
 });

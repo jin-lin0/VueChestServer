@@ -1,17 +1,28 @@
 const express = require("express");
 const {
   listNotifications,
-  unreadCount,
   markRead,
   markAllRead,
   removeNotification,
 } = require("../services/notificationService");
-const { authMiddleware } = require("../middleware/auth");
+const { authMiddleware, withAccountFields } = require("../middleware/auth");
+const { literal } = require("sequelize");
 
 const router = express.Router();
-router.use(authMiddleware);
+// 角标和列表都需要全局未读数，利用 (userId, readAt) 索引和会话一起查出。
+const withUnreadCount = withAccountFields([
+  [
+    literal("(SELECT COUNT(*) FROM notifications n WHERE n.userId = `User`.id AND n.readAt IS NULL)"),
+    "unreadCount",
+  ],
+]);
 
-router.get("/", async (req, res) => {
+router.get("/unread-count", withUnreadCount, (_req, res) => {
+  const count = Number(res.locals.account.get("unreadCount"));
+  res.json({ success: true, data: { count } });
+});
+
+router.get("/", withUnreadCount, async (req, res) => {
   const result = await listNotifications(req.user.id, {
     page: req.query.page,
     limit: req.query.limit,
@@ -19,13 +30,15 @@ router.get("/", async (req, res) => {
     offset: req.query.offset,
     unreadOnly: req.query.unread === "true" || req.query.unreadOnly === "true",
   });
-  res.json({ success: true, data: result.items, pagination: result.pagination });
+  res.json({
+    success: true,
+    data: result.items,
+    pagination: result.pagination,
+    unreadCount: Number(res.locals.account.get("unreadCount")),
+  });
 });
 
-// 顶栏角标只需要一个数字，单独给一个轻量端点，避免拉整页数据。
-router.get("/unread-count", async (req, res) => {
-  res.json({ success: true, data: { count: await unreadCount(req.user.id) } });
-});
+router.use(authMiddleware);
 
 router.post("/read", async (req, res) => {
   const updated = await markRead(req.user.id, req.body?.ids);

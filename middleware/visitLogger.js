@@ -132,6 +132,12 @@ async function flushEntries() {
     await VisitLog.sequelize.query(sql, { replacements });
     return { flushed: records.length, failed: 0 };
   } catch (e) {
+    // 超时发生在获取连接时，尚未执行写入。不要把同一批拆成大量新请求继续排队。
+    if (e.name === "SequelizeConnectionAcquireTimeoutError") {
+      for (const { key, count } of records) requeue(key, count);
+      console.error(`访问日志等待连接超时，已回填 ${records.length} 个维度`);
+      return { flushed: 0, failed: records.length };
+    }
     // 连接在回包前断开时，服务端可能已经提交；不能把“没收到成功响应”当成“没有写入”。
     if (hasCode(e, AMBIGUOUS_WRITE_CODES)) {
       console.error(`访问日志归档结果无法确认（${records.length} 个维度），跳过重放以免重复计数：${e.message}`);
@@ -152,7 +158,7 @@ async function flushOneByOne(records) {
   let failed = 0;
 
   // 限制每批并发数，避免兜底写入占满正常请求的连接队列。
-  const CONCURRENCY = 16;
+  const CONCURRENCY = process.env.VERCEL ? 1 : 4;
   for (let start = 0; start < records.length; start += CONCURRENCY) {
     const batch = records.slice(start, start + CONCURRENCY);
     await Promise.all(

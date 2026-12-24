@@ -4,7 +4,7 @@ const User = require("../models/user");
 const UserWorkspace = require("../models/userWorkspace");
 const UserSession = require("../models/userSession");
 const MarketApp = require("../models/marketApp");
-const { authMiddleware } = require("../middleware/auth");
+const { authMiddleware, withAccountFields } = require("../middleware/auth");
 const { sendVerificationEmail, sendResetCodeEmail } = require("../utils/mail");
 const {
   createCode,
@@ -40,6 +40,7 @@ const router = express.Router();
 function authUserInfo(user) {
   const info = user.toJSON();
   delete info.installedApps;
+  delete info.sessions;
   return info;
 }
 
@@ -378,21 +379,13 @@ router.post("/login", async (req, res) => {
 });
 
 // 获取当前登录用户信息
-router.get("/me", authMiddleware, async (req, res) => {
-  const user = await User.findByPk(req.user.id);
-
-  if (!user) {
-    return res.status(404).json({
-      error: "用户不存在",
-      code: "NOT_FOUND",
-    });
-  }
-
-  res.json({
-    success: true,
-    data: authUserInfo(user),
-  });
-});
+router.get(
+  "/me",
+  withAccountFields(["email", "avatar", "lastLoginAt", "createdAt", "updatedAt"]),
+  (_req, res) => {
+    res.json({ success: true, data: authUserInfo(res.locals.account) });
+  },
+);
 
 router.post("/logout", authMiddleware, async (req, res) => {
   await UserSession.update(
@@ -517,19 +510,8 @@ async function findApprovedAppIds(ids) {
 }
 
 // 获取已安装应用列表
-router.get("/installed-apps", authMiddleware, async (req, res) => {
-  const user = await User.findByPk(req.user.id, {
-    attributes: ["id", "installedApps"],
-  });
-
-  if (!user) {
-    return res.status(404).json({ error: "用户不存在" });
-  }
-
-  res.json({
-    success: true,
-    data: user.installedApps,
-  });
+router.get("/installed-apps", withAccountFields(["installedApps"]), (_req, res) => {
+  res.json({ success: true, data: res.locals.account.installedApps });
 });
 
 // 全量更新已安装应用列表（合并用）
@@ -598,24 +580,23 @@ router.patch("/installed-apps", authMiddleware, async (req, res) => {
 
 // ─── 个人工作台云同步 ─────────────────────────
 
-router.get("/workspace", authMiddleware, async (req, res) => {
-  const workspace = await UserWorkspace.findOne({
-    where: { userId: req.user.id },
-  });
-  const config = workspace
-    ? splitCloudEnvelope(workspace.config).workspace
-    : null;
-  res.json({
-    success: true,
-    data:
-      workspace && config
-        ? {
-            config,
-            updatedAt: workspace.updatedAt.toISOString(),
-          }
-        : null,
-  });
-});
+// 仅云同步读接口在校验会话时取出一对一的工作台配置。写操作仍重新读库。
+const withWorkspace = withAccountFields([], [
+  { association: "workspace", attributes: ["config", "updatedAt"], required: false },
+]);
+
+function readCloudConfig(key) {
+  return (_req, res) => {
+    const { workspace } = res.locals.account;
+    const config = workspace ? splitCloudEnvelope(workspace.config)[key] : null;
+    res.json({
+      success: true,
+      data: config ? { config, updatedAt: workspace.updatedAt.toISOString() } : null,
+    });
+  };
+}
+
+router.get("/workspace", withWorkspace, readCloudConfig("workspace"));
 
 router.put("/workspace", authMiddleware, async (req, res) => {
   const config = sanitizeWorkspaceConfig(req.body?.config);
@@ -662,24 +643,7 @@ router.delete("/workspace", authMiddleware, async (req, res) => {
 
 // ─── 选择性云同步 ───────────────────────────
 
-router.get("/sync", authMiddleware, async (req, res) => {
-  const workspace = await UserWorkspace.findOne({
-    where: { userId: req.user.id },
-  });
-  const config = workspace
-    ? splitCloudEnvelope(workspace.config).selectiveSync
-    : null;
-  res.json({
-    success: true,
-    data:
-      workspace && config
-        ? {
-            config,
-            updatedAt: workspace.updatedAt.toISOString(),
-          }
-        : null,
-  });
-});
+router.get("/sync", withWorkspace, readCloudConfig("selectiveSync"));
 
 router.put("/sync", authMiddleware, async (req, res) => {
   const config = sanitizeSelectiveSyncConfig(req.body?.config);

@@ -1,5 +1,3 @@
-const { Resend } = require("resend");
-
 // 延迟初始化，避免缺少 key 时模块加载就报错
 let resendClient = null;
 
@@ -8,6 +6,7 @@ function getClient() {
     throw new Error("未配置 RESEND_KEY 环境变量");
   }
   if (!resendClient) {
+    const { Resend } = require("resend");
     resendClient = new Resend(process.env.RESEND_KEY);
   }
   return resendClient;

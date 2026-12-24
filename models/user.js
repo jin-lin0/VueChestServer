@@ -1,6 +1,8 @@
 const { DataTypes } = require("sequelize");
 const sequelize = require("../config/database");
 const bcrypt = require("bcryptjs");
+const UserSession = require("./userSession");
+const UserWorkspace = require("./userWorkspace");
 
 const User = sequelize.define(
   "User",
@@ -66,6 +68,9 @@ const User = sequelize.define(
     ],
   },
 );
+
+User.hasMany(UserSession, { as: "sessions", foreignKey: "userId", constraints: false });
+User.hasOne(UserWorkspace, { as: "workspace", foreignKey: "userId", constraints: false });
 
 User.beforeCreate(async (user) => {
   if (user.password) {

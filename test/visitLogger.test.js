@@ -372,8 +372,7 @@ test("逐条兜底按批并发，不会一次把连接池排满", async () => {
     );
     const result = await flushQuietly(logger);
     assert.deepEqual(result, { flushed: 40, failed: 0 });
-    assert.ok(maxInFlight <= 16, `每批最多 16 个，实测并发峰值 ${maxInFlight}`);
-    assert.ok(maxInFlight > 1, "不该退回串行");
+    assert.equal(maxInFlight, process.env.VERCEL ? 1 : 4);
   } finally {
     restore();
   }
@@ -510,6 +509,31 @@ test("flush 期间新请求占满 buffer 后，失败回填也不得突破容量
     rejectBulk(new Error("database unavailable"));
     assert.deepEqual(await flushing, { flushed: 0, failed: cap });
     assert.equal(logger.getBufferSize(), cap);
+  } finally {
+    restore();
+  }
+});
+
+test("连接池超时直接回填整批，下一轮合并新计数，避免逐条抢连接", async () => {
+  const visitLog = makeBulkVisitLog({
+    onQuery: async (_sql, _options, number) => {
+      if (number === 2)
+        throw Object.assign(new Error("Operation timeout"), { name: "SequelizeConnectionAcquireTimeoutError" });
+    },
+  });
+  let individual = 0;
+  visitLog.findOrCreate = async () => { individual++; return okRow(); };
+  const { logger, restore } = freshLogger(visitLog);
+  try {
+    await seed(logger, ["/api/a", "/api/a", "/api/b"]);
+    assert.deepEqual(await flushQuietly(logger), { flushed: 0, failed: 2 });
+    assert.equal(individual, 0);
+    assert.equal(logger.getBufferSize(), 2);
+    hit(logger, { path: "/api/a" });
+    assert.deepEqual(await logger.flushToDB(), { flushed: 2, failed: 0 });
+    const { replacements } = visitLog.calls.at(-1).options;
+    assert.equal(replacements[4], 3);
+    assert.equal(replacements[9], 1);
   } finally {
     restore();
   }

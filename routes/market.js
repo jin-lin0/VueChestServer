@@ -23,6 +23,7 @@ const {
   reviewFeedback,
 } = require("../services/marketVersionService");
 const { adminVersions, parseScreenshots } = require("../services/marketAdmin");
+const { marketCounts } = require("../services/adminStats");
 const { safeNotify } = require("../services/notificationService");
 const { notifyReviewResult } = require("../services/marketNotifications");
 
@@ -598,12 +599,7 @@ router.post("/apps", authMiddleware, async (req, res) => {
 });
 
 router.get("/admin/counts", authMiddleware, adminOnly, async (_req, res) => {
-  const [catalog, reviews, reports] = await Promise.all([
-    MarketApp.count(),
-    MarketAppVersion.count({ where: { reviewStatus: "pending" } }),
-    AppReport.count({ where: { status: "open" } }),
-  ]);
-  res.json({ success: true, data: { catalog, reviews, reports } });
+  res.json({ success: true, data: await marketCounts() });
 });
 
 router.get(
