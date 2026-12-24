@@ -234,20 +234,23 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 
 ### 凭据从哪来
 
-WorkBuddy 的 AT/RT 只能用短信验证码登录换取，因此登录流程也放在本仓库，不依赖外部项目：
+请在浏览器所在的电脑运行登录脚本。脚本使用本仓库的数据库配置和 `DAILY_ENCRYPTION_KEY`，默认将令牌加密保存到对应超管账号。
 
 ```bash
 cd VueChestServer
-pnpm login                                # 方向键选站点，回车后走该站点登录
-pnpm login workbuddy-cn                   # 直接指定站点
-pnpm login workbuddy-cn --dry-run         # 只打印凭据，不改数据库
+pnpm run login                                # 方向键选站点，回车后走该站点登录
+pnpm run login lobsterai                      # 浏览器授权登录有道龙虾
+pnpm run login workbuddy-cn                   # 短信登录 WorkBuddy
+pnpm run login workbuddy-cn --dry-run         # 只打印凭据，不改数据库
 ```
 
-不写站点时进入交互式选择（↑/↓ 移动、回车确认），避免记站点 ID、也避免把凭据写到错误任务上。
+macOS 也可双击 `scripts/site-login/LobsterAI.command`。有道仅接受本机回调，授权期间会在 `127.0.0.1` 随机端口临时监听，3 分钟超时。登录成功后回到每日任务刷新状态。使用本机后端时也能直接在「配置凭据」中点「有道一键登录」。线上部署请确认本机与线上使用同一个数据库和加密密钥。
+
+省略站点可用方向键选择。请保留命令中的 `run`，以免启动包管理器的仓库登录。仅显式指定 `--dry-run` 时会把令牌打印到终端。
 
 选定站点后，脚本按该站点的登录方式取凭据：WorkBuddy 是发短信 → 输入验证码 → 换到 AT/RT，再调用一次续期接口验证可用性。**续期会轮换令牌**，所以脚本默认保存轮换后的新值，并直接走 `configure()` 加密入库，无需再手工调 PUT 接口。
 
-参数分两层：通用入口只认 `--owner <超管ID>`（默认取唯一启用的 super_admin，多个时必须显式指定）和 `--dry-run`；`--phone` / `--code` / `--no-verify` 是 `workbuddy-cn` 自己的站点参数——各站点登录方式不同（短信、Cookie、账密……），所以由站点脚本解析。`pnpm login --help` 看站点清单，`pnpm login workbuddy-cn --help` 看该站点参数。新增站点时在 `scripts/site-login/` 下加一份登录脚本、注册进 `index.js` 的 `providers`，交互列表会自动带出该站点。
+参数分两层：通用入口只认 `--owner <超管ID>`（默认取唯一启用的 super_admin，多个时必须显式指定）和 `--dry-run`；`--phone` / `--code` / `--no-verify` 是 `workbuddy-cn` 自己的站点参数——各站点登录方式不同（短信、Cookie、账密……），所以由站点脚本解析。`pnpm run login --help` 看站点清单，`pnpm run login workbuddy-cn --help` 看该站点参数。新增站点时在 `scripts/site-login/` 下加一份登录脚本、注册进 `index.js` 的 `providers`，交互列表会自动带出该站点。
 
 计划每天 UTC 01:17（北京时间 09:17）运行，Hobby 可能延迟。最多并发两个账号任务，总预算默认 240 秒、单任务 60 秒，可用 `DAILY_BUDGET_MS` 和 `DAILY_TASK_TIMEOUT_MS` 调整；两者都要小于部署后的函数时长。多超管各自配置后，预算要覆盖全部「超管 × 站点」账号，站点或超管增加时需同步评估。数据库租约协调跨实例并发，同一归属账号在业务日期完成后跳过，失败可补跑。
 
@@ -258,6 +261,19 @@ pnpm login workbuddy-cn --dry-run         # 只打印凭据，不改数据库
 - 魔搭国内站（`modelscope`）在超管后台录入[个人访问令牌](https://modelscope.cn/my/access/token)（`ms-` 开头，字段名 `token`）。按北京时间核对当天登录收入，合并绑定阿里云的额外奖励。只查询登录信息、魔粒账单和余额。
 - 派猫旅行（`workbuddy-travel`）复用同一超管的 `workbuddy-cn` 凭据。首次运行前沿用签到开关，之后可独立暂停。清除 WorkBuddy 凭据后两项任务都会停止运行。
 - 早上先领取已到站的奖励，再按当日名额派猫。旅行中记为 `pending`，不计入今日完成。下午和后台的「检查奖励」只查状态、领取到站奖励。若下午仍在途中，下次日常执行会再检查。需要账号已拥有猫咪，任务不会自动领养、抽奖或消费积分。
+
+### AI 福利站、WPS 灵犀、有道龙虾与天翼 AI（服务器执行）
+
+在超管后台 `/admin/daily` 分别配置账号，仅填写对应字段的值。首次保存后可点「立即执行」核验。四项任务共用北京时间 09:17 的执行计划，提交后会重新读取当日状态。
+
+| 站点及任务 ID | 账号凭据 | 执行范围 |
+| --- | --- | --- |
+| [AI 福利站](https://apifuli.com/checkin) `apifuli` | 该站 Local Storage 的 `auth_token`，可选 `refresh_token` | 仅该域名的 Sub2API 签到接口，模型 API Key 无法签到 |
+| [WPS 灵犀](https://lingxi.wps.cn/) `wps-lingxi` | Cookie 中的 `wps_sid` | 每日签到格 |
+| [有道 LobsterAI](https://lobsterai.youdao.com/) `lobsterai` | 授权登录，或填写客户端的 `accessToken` 和可选的 `refreshToken` | 当前活动开放的 `check_in` 动作 |
+| [天翼 AI](https://agent.teleai.com.cn/teleagent) `teleagent` | Cookie 中的 `operationToken` | 每日登录积分，跳过推广和外链 |
+
+AI 福利站和有道的接口字段名为 `accessToken` 和 `refreshToken`。提供刷新令牌后，查询时发现登录过期会尝试续期一次，加密保存新值。请使用同一账号的一组令牌。站点若轮换刷新令牌，原登录会话可能需要重新登录。手动更新时请一并填入要保留的刷新令牌。
 
 ### 掘金（worker 执行）
 
@@ -291,6 +307,7 @@ GitHub 仓库里配 Variable `DAILY_SERVER` 和 Secret `CRON_SECRET`，
 | `PUT /api/daily/admin/credentials/:task` | `super_admin` | 保存或替换凭据 |
 | `DELETE /api/daily/admin/credentials/:task` | `super_admin` | 清除凭据（停用任务） |
 | `PUT /api/daily/admin/tasks/:task/enabled` | `super_admin` | 暂停/恢复定时执行，body `{"enabled":false}` |
+| `POST /api/daily/admin/login/lobsterai` | `super_admin` | 仅限本机，返回有道授权地址及加密保存结果（SSE） |
 | `POST /api/daily/admin/tasks/:task/run` | `super_admin` | 单任务立即执行，可传 `{"force":true}`。派猫任务传 `{"collectOnly":true}` 时只检查并领取奖励 |
 | `GET /api/daily/admin/logs` | `super_admin` | 执行日志，支持 `task`、`result`（`completed`、`pending`、`skipped`、`failed`）、`success`、`limit`、`offset` |
 | `GET /api/daily/admin/audits` | `super_admin` | 配置操作审计，支持 `task`、`limit`、`offset` |
@@ -370,6 +387,8 @@ pnpm run dev
 <summary>第三方参考与许可</summary>
 
 WorkBuddy 签到、派猫旅行和魔搭登录奖励的接口流程参考了 [WorkBuddy-Daily](https://github.com/L0NE-6/WorkBuddy-Daily) 和 [ModelScope-Daily](https://github.com/L0NE-6/ModelScope-Daily)，使用 Node.js 独立实现。
+
+AI 福利站的接口流程参考了该站签到页和 [magpie-auto-checkin](https://github.com/connoryang331/magpie-auto-checkin)。灵犀、龙虾和天翼 AI 的接口流程参考了 [dsh-checkin-all](https://github.com/AIcivilization/dsh-checkin-all/tree/main/lib/providers) 与 [LobsterAI 活动客户端](https://github.com/netease-youdao/LobsterAI/blob/main/src/main/libs/activity/activityClient.ts)。
 
 MIT License
 

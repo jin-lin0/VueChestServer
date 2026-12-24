@@ -2,10 +2,11 @@
 /**
  * 自动签到凭据录入脚本：本地跑一遍登录，直接得到 AT/RT 并写进数据库。
  *
- *   pnpm login                                   # 方向键选站点，回车确认
- *   pnpm login workbuddy-cn
- *   pnpm login workbuddy-cn --phone 13800000000 --code 123456
- *   pnpm login workbuddy-cn --dry-run            # 只打印，不写库
+ *   pnpm run login                                   # 方向键选站点，回车确认
+ *   pnpm run login workbuddy-cn
+ *   pnpm run login lobsterai
+ *   pnpm run login workbuddy-cn --phone 13800000000 --code 123456
+ *   pnpm run login workbuddy-cn --dry-run            # 只打印，不写库
  *
  * 为什么不放在外部项目：凭据格式、加密密钥、入库方式都在本仓库，
  * 登录脚本放这里才能"跑完即用"，不必手工复制或跨仓库同步。
@@ -20,11 +21,13 @@ const State = require("../../models/dailyTaskState");
 const Run = require("../../models/cronRun");
 const { tasks, createDailyTaskService } = require("../../services/daily");
 const workbuddy = require("./workbuddy-cn");
+const lobsterai = require("./lobsterai");
+const { encryptionKey } = require("../../utils/taskCredentials");
 const { selectOption } = require("./prompt-select");
 
-const providers = new Map([[workbuddy.id, workbuddy]]);
+const providers = new Map([workbuddy, lobsterai].map((item) => [item.id, item]));
 
-const HELP = `用法: pnpm login [站点] [站点选项...]
+const HELP = `用法: pnpm run login [站点] [站点选项...]
 
 不写站点时进入交互式选择（方向键移动，回车确认）；其余参数原样交给该站点的登录脚本。
 
@@ -128,10 +131,11 @@ async function main() {
       `没有为「${taskId}」提供登录脚本，可选：${[...providers.keys()].join("、")}`,
     );
   if (args.help) {
-    console.log(`用法: pnpm login ${provider.usage}\n\n${provider.description}`);
+    console.log(`用法: pnpm run login ${provider.usage}\n\n${provider.description}`);
     return;
   }
 
+  if (!args.dryRun) encryptionKey();
   const ownerId = await resolveOwnerId(args.owner);
   const prompter = createPrompter();
   try {
@@ -142,22 +146,17 @@ async function main() {
     });
     prompter.close();
 
-    if (!args.dryRun) {
-      const service = createDailyTaskService({ State, Run });
-      await service.configure(ownerId, provider.id, credentials);
+    if (args.dryRun) {
+      console.log("仅预览，以下凭据未写入数据库，请勿分享");
+      console.log(`accessToken : ${credentials.accessToken}`);
+      console.log(`refreshToken: ${credentials.refreshToken}`);
+      return;
     }
 
-    console.log("\n" + "═".repeat(60));
-    console.log(`✅ ${taskLabel(provider.id)} 凭据（账号 ${account}）`);
-    console.log(`accessToken : ${credentials.accessToken}`);
-    console.log(`refreshToken: ${credentials.refreshToken}`);
-    console.log("═".repeat(60));
-    console.log(
-      args.dryRun
-        ? "ℹ️ dry-run：未写入数据库"
-        : "💾 已加密写入 daily_task_states，定时任务会直接使用这份凭据",
-    );
-    console.log("ℹ️ 令牌每次续期都会轮换，请勿再手工粘贴旧值覆盖");
+    const service = createDailyTaskService({ State, Run });
+    await service.configure(ownerId, provider.id, credentials);
+    const label = taskLabel(provider.id);
+    console.log(`✅ ${label}${account ? `（账号 ${account}）` : ""} 登录成功，凭据已加密保存`);
   } finally {
     prompter.close();
   }

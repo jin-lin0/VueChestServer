@@ -6,6 +6,7 @@ const cronAuth = require("../middleware/cronAuth");
 const { authMiddleware } = require("../middleware/auth");
 const { superAdminOnly } = require("../middleware/superAdmin");
 const { TaskError } = require("../utils/taskCredentials");
+const lobsteraiLogin = require("../services/daily/lobsteraiLogin");
 const {
   executionJob,
   configJob,
@@ -236,6 +237,43 @@ async function setGlobalEnabled(taskId, ownerId, enabled) {
 // ===== 超管后台 =====
 // 与上面的 Cron 入口完全分离：这里使用 VueChest 登录态和超级管理员角色。
 
+function canLoginLocally(req) {
+  return !process.env.VERCEL &&
+    ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress) &&
+    ["localhost", "127.0.0.1", "[::1]"].includes(req.hostname) &&
+    !req.headers["x-forwarded-for"] && !req.headers.forwarded;
+}
+
+// 有道只回调浏览器所在电脑的环回地址。将单次授权绑定到超管的这条连接。
+router.post("/admin/login/lobsterai", authMiddleware, superAdminOnly, async (req, res) => {
+  if (!canLoginLocally(req))
+    throw new TaskError("请在本机运行有道授权登录", "LOBSTERAI_LOCAL_ONLY", 403);
+  const controller = new AbortController();
+  const { signal } = controller;
+  res.once("close", () => controller.abort());
+  res.set({
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-store, no-transform",
+    "X-Accel-Buffering": "no",
+  });
+  const send = (data) => res.write(`data: ${JSON.stringify(data)}\n\n`);
+  try {
+    const credentials = await lobsteraiLogin.authorize({
+      signal,
+      onReady: (url) => send({ type: "authorize", url }),
+    });
+    signal.throwIfAborted();
+    await service.configure(req.user.id, "lobsterai", credentials);
+    await audit("lobsterai", req.user, "授权登录");
+    if (!signal.aborted) send({ type: "saved" });
+  } catch (error) {
+    if (!signal.aborted)
+      send({ type: "error", message: error instanceof TaskError ? error.message : "有道登录失败，请重试" });
+  } finally {
+    res.end();
+  }
+});
+
 router.get("/admin/tasks", authMiddleware, superAdminOnly, async (req, res) => {
   const ownerId = req.user.id;
   const items = await Promise.all(
@@ -274,6 +312,7 @@ router.get("/admin/tasks", authMiddleware, superAdminOnly, async (req, res) => {
         : configured && state?.lastCompletedDate === today;
       return {
         ...taskMeta(task),
+        ...(task.id === "lobsterai" && { localLogin: canLoginLocally(req) }),
         ...scheduleMeta(task, today),
         ranToday,
         ownerId,

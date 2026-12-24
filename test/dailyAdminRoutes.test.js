@@ -236,6 +236,10 @@ async function withRouter(run) {
         unconfiguredTask,
         require("../services/daily/workbuddyTravel"),
         require("../services/daily/modelscope"),
+        require("../services/daily/apifuli"),
+        require("../services/daily/lingxi"),
+        require("../services/daily/lobsterai"),
+        require("../services/daily/teleagent"),
       ],
       globalTasks: [
         {
@@ -398,6 +402,22 @@ test("后台展示的北京时间与两个调度器的计划一致，周日不�
     assert.match(workflow, /cron: "0 22 \* \* \*"/);
     assert.equal(tasks["workbuddy-cn"].schedule, "每天 09:17");
     assert.equal(tasks.modelscope.schedule, "每天 09:17");
+    for (const [id, keys] of Object.entries({
+      apifuli: ["accessToken", "refreshToken"],
+      "wps-lingxi": ["wps_sid"],
+      lobsterai: ["accessToken", "refreshToken"],
+      teleagent: ["operationToken"],
+    })) {
+      const item = tasks[id];
+      assert.equal(item.schedule, "每天 09:17");
+      assert.equal(item.executor, "server");
+      assert.equal(item.configured, false);
+      assert.deepEqual(item.credentialFields.map((field) => field.key), keys);
+      for (const field of item.credentialFields) {
+        assert.equal(field.type, "password");
+        assert.equal(field.required, field.key !== "refreshToken");
+      }
+    }
     assert.equal(tasks["workbuddy-travel"].schedule, "09:17 派猫 · 15:17 领奖");
     assert.equal(tasks.juejin.schedule, "每天 06:00");
     assert.equal(tasks["stock-digest"].schedule, "周一至周五 08:30");
@@ -564,6 +584,49 @@ test("任务开关只接受布尔值，并把状态交给签到服务", async ()
     assert.deepEqual(toggled, [
       { ownerId: 1, id: "workbuddy-cn", enabled: false },
     ]);
+  });
+});
+
+test("有道授权仅对本机超管开放，保存后发送完成事件并记录审计", async (t) => {
+  const login = require("../services/daily/lobsteraiLogin");
+  const value = { accessToken: "secret-access", refreshToken: "secret-refresh" };
+  const authorize = t.mock.method(login, "authorize", async ({ onReady }) => {
+    onReady("https://lobsterai.youdao.com/portal#/login?state=test");
+    return value;
+  });
+  await withRouter(async ({ request, configurations, runRows }) => {
+    const path = "/admin/login/lobsterai";
+    for (const headers of [
+      { Authorization: "Bearer admin" },
+      { "X-Forwarded-For": "203.0.113.10" },
+    ]) {
+      assert.equal((await request(path, { method: "POST", headers })).status, 403);
+    }
+    assert.equal(authorize.mock.callCount(), 0);
+    const { data } = await (await request("/admin/tasks")).json();
+    assert.equal(data.items.find((item) => item.id === "lobsterai").localLogin, true);
+    const response = await request(path, { method: "POST" });
+    assert.match(response.headers.get("content-type"), /text\/event-stream/);
+    assert.match(response.headers.get("cache-control"), /no-store/);
+    const text = await response.text();
+    assert.doesNotMatch(text, /secret|accessToken|refreshToken/);
+    assert.match(text, /"type":"authorize".*\n\ndata: {"type":"saved"}/);
+    assert.deepEqual(configurations, [{ ownerId: 1, id: "lobsterai", value }]);
+    const audit = runRows.find((row) => row.job === "daily-config:lobsterai");
+    assert.equal(audit.detail, "admin#1 授权登录");
+  });
+});
+
+test("授权失败时不覆盖凭据，后台响应隐藏内部错误", async (t) => {
+  t.mock.method(require("../services/daily/lobsteraiLogin"), "authorize", async () => {
+    throw new Error("sensitive details");
+  });
+  await withRouter(async ({ request, configurations }) => {
+    const response = await request("/admin/login/lobsterai", { method: "POST" });
+    const text = await response.text();
+    assert.match(text, /"type":"error"/);
+    assert.doesNotMatch(text, /sensitive details/);
+    assert.deepEqual(configurations, []);
   });
 });
 
