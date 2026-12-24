@@ -1,4 +1,5 @@
 const express = require("express");
+const { Op } = require("sequelize");
 const State = require("../models/dailyTaskState");
 const Run = require("../models/cronRun");
 const cronAuth = require("../middleware/cronAuth");
@@ -82,16 +83,65 @@ router.post("/report", cronAuth, async (req, res) => {
   res.json({ success: true, data });
 });
 
+const SKIPPED_STATUSES = ["inactive", "skipped"];
+
 function serializeRun(row) {
   if (!row) return null;
+  const prefix =
+    /^(success|already_done|pending|failed|inactive|skipped): /.exec(
+      row.detail,
+    );
+  const status = row.success ? prefix?.[1] || "success" : "failed";
   return {
     id: row.id,
     success: row.success,
-    pending: row.detail?.startsWith("pending: ") === true,
+    status,
+    pending: status === "pending",
     ownerId: row.ownerId ?? null,
     durationMs: row.durationMs,
-    detail: row.detail,
+    detail: prefix ? row.detail.slice(prefix[0].length) : row.detail,
     createdAt: row.createdAt,
+  };
+}
+
+// 按执行阶段过滤后再分页。待领奖和跳过都没有报错，但不计入已完成。
+function resultFilter(result) {
+  if (result === "failed") return { success: false };
+  const startsWith = (key) => ({ detail: { [Op.like]: `${key}: %` } });
+  if (result === "pending") return { success: true, ...startsWith("pending") };
+  if (result === "skipped")
+    return { success: true, [Op.or]: SKIPPED_STATUSES.map(startsWith) };
+  if (result === "completed")
+    return {
+      success: true,
+      [Op.or]: [
+        { detail: null },
+        {
+          [Op.and]: ["pending", ...SKIPPED_STATUSES].map((key) => ({
+            detail: { [Op.notLike]: `${key}: %` },
+          })),
+        },
+      ],
+    };
+  throw new TaskError("执行结果筛选无效", "INVALID_DAILY_FILTER", 400);
+}
+
+// 北京时间，测试会与 Vercel 和 GitHub Actions 的 UTC 计划核对。
+function scheduleMeta(task, today) {
+  if (task.id === "stock-digest") {
+    const weekday = new Date(today).getUTCDay();
+    return {
+      schedule: "周一至周五 08:30",
+      scheduledToday: weekday >= 1 && weekday <= 5,
+    };
+  }
+  if (task.id === "juejin")
+    return { schedule: "每天 06:00", scheduledToday: true };
+  if (task.executor === "worker" || task.requiresCredentials === false)
+    return {};
+  return {
+    schedule: task.collectLater ? "09:17 派猫 · 15:17 领奖" : "每天 09:17",
+    scheduledToday: true,
   };
 }
 
@@ -108,6 +158,7 @@ function taskMeta(task) {
           ? "global"
           : "server",
     requiresCredentials: task.requiresCredentials !== false,
+    credentialSource: task.credentialSource,
     credentialSourceName: task.credentialSource
       ? findTask(task.credentialSource).name
       : undefined,
@@ -200,7 +251,7 @@ router.get("/admin/tasks", authMiddleware, superAdminOnly, async (req, res) => {
           }),
           Run.findOne({ where: runWhere, order: [["id", "DESC"]] }),
           Run.findOne({
-            where: { ...runWhere, success: true },
+            where: { ...runWhere, ...resultFilter("completed") },
             order: [["id", "DESC"]],
           }),
           Run.findOne({
@@ -214,14 +265,17 @@ router.get("/admin/tasks", authMiddleware, superAdminOnly, async (req, res) => {
             : null,
         ]);
       const today = dayKey(Date.now(), task.timeZone);
+      const latest = serializeRun(lastRun);
+      const ranToday = !!latest && dayKey(latest.createdAt, task.timeZone) === today;
       const configured = global || !!(task.credentialSource ? source : state);
       // 全局任务没有 lastCompletedDate：以最近一次成功记录的业务日期判断今日是否已执行。
       const todayCompleted = global
-        ? !!lastRun?.success &&
-          dayKey(lastRun.createdAt, task.timeZone) === today
+        ? ranToday && latest.success && latest.status !== "skipped"
         : configured && state?.lastCompletedDate === today;
       return {
         ...taskMeta(task),
+        ...scheduleMeta(task, today),
+        ranToday,
         ownerId,
         configured,
         enabled: state?.enabled ?? source?.enabled ?? true,
@@ -231,18 +285,14 @@ router.get("/admin/tasks", authMiddleware, superAdminOnly, async (req, res) => {
           (source?.leaseUntil &&
             new Date(source.leaseUntil).getTime() > Date.now())
         ),
-        pending:
-          configured &&
-          !todayCompleted &&
-          lastRun?.detail?.startsWith("pending: ") === true &&
-          dayKey(lastRun.createdAt, task.timeZone) === today,
+        pending: configured && !todayCompleted && ranToday && latest.pending,
         todayCompleted,
         lastCompletedDate: global
           ? todayCompleted
             ? today
             : null
           : state?.lastCompletedDate || null,
-        lastRun: serializeRun(lastRun),
+        lastRun: latest,
         lastSuccessAt: lastSuccess?.createdAt || null,
         lastFailureAt: lastFailure?.createdAt || null,
       };
@@ -357,12 +407,14 @@ router.get(
     const task = parseTaskParam(req.query.task);
     const success = parseSuccess(req.query.success);
     const { limit, offset } = parsePaging(req.query);
-    const where = executionWhere({
+    let where = executionWhere({
       taskId: task,
       ownerId: req.user.id,
       globalTaskIds,
     });
     if (success !== undefined) where.success = success;
+    if (req.query.result)
+      where = { [Op.and]: [where, resultFilter(req.query.result)] };
     const [rows, total] = await Promise.all([
       Run.findAll({ where, order: [["id", "DESC"]], limit, offset }),
       Run.count({ where }),

@@ -63,7 +63,7 @@ async function runStockDigest() {
   const off = new Set(disabled.map((row) => row.ownerId));
   const targets = recipients.filter((item) => !off.has(item.ownerId));
   if (!targets.length) {
-    await record(true, 0, "所有超管都已暂停策略日报，跳过");
+    await record(true, 0, "skipped: 所有超管都已暂停策略日报");
     return { success: true, result: { skipped: true, mails: [] } };
   }
 

@@ -292,7 +292,7 @@ GitHub 仓库里配 Variable `DAILY_SERVER` 和 Secret `CRON_SECRET`，
 | `DELETE /api/daily/admin/credentials/:task` | `super_admin` | 清除凭据（停用任务） |
 | `PUT /api/daily/admin/tasks/:task/enabled` | `super_admin` | 暂停/恢复定时执行，body `{"enabled":false}` |
 | `POST /api/daily/admin/tasks/:task/run` | `super_admin` | 单任务立即执行，可传 `{"force":true}`。派猫任务传 `{"collectOnly":true}` 时只检查并领取奖励 |
-| `GET /api/daily/admin/logs` | `super_admin` | 执行日志，支持 `task`、`success`、`limit`、`offset` |
+| `GET /api/daily/admin/logs` | `super_admin` | 执行日志，支持 `task`、`result`（`completed`、`pending`、`skipped`、`failed`）、`success`、`limit`、`offset` |
 | `GET /api/daily/admin/audits` | `super_admin` | 配置操作审计，支持 `task`、`limit`、`offset` |
 
 凭据始终只写不读：接口响应、日志和页面都不会回显 Access Token、Refresh Token 或 Cookie。数据库中也只保存 AES-256-GCM 密文，不提供明文录入或“是否加密”开关。若确实需要直接在数据库录入，必须自行按既有格式生成密文；否则请在后台页面或使用 `PUT /api/daily/credentials/:task` 写入。

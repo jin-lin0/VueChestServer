@@ -356,6 +356,9 @@ test("任务列表只返回状态与字段元数据，不泄露凭据", async ()
     assert.equal(item.todayCompleted, true);
     assert.equal(item.lastRun.id, 6);
     assert.equal(item.lastRun.success, false);
+    assert.equal(item.lastRun.status, "failed");
+    assert.equal(item.lastRun.detail, "上游超时");
+    assert.equal(item.ranToday, true);
     assert.equal(item.lastRun.durationMs, 800);
     assert.equal(item.lastSuccessAt, "2026-11-03T01:00:00.000Z");
     assert.equal(item.lastFailureAt, "2026-11-08T01:00:00.000Z");
@@ -370,8 +373,75 @@ test("任务列表只返回状态与字段元数据，不泄露凭据", async ()
     const travel = body.data.items.find((row) => row.id === "workbuddy-travel");
     assert.equal(travel.configured, true);
     assert.equal(travel.credentialSourceName, task.name);
+    assert.equal(travel.credentialSource, task.id);
     assert.equal(travel.todayCompleted, false);
     assert.deepEqual(travel.credentialFields, []);
+  });
+});
+
+test("后台展示的北京时间与两个调度器的计划一致，周日不要求日报完成", async () => {
+  await withRouter(async ({ request }) => {
+    const { data } = await (await request("/admin/tasks")).json();
+    const tasks = Object.fromEntries(data.items.map((row) => [row.id, row]));
+    const crons = require("../vercel.json").crons;
+    const schedule = (path) => crons.find((row) => row.path === path).schedule;
+    assert.equal(schedule("/api/daily/run"), "17 1 * * *");
+    assert.equal(schedule("/api/daily/collect"), "17 7 * * *");
+    assert.equal(schedule("/api/stock-digest/run"), "30 0 * * 1-5");
+    const workflow = require("node:fs").readFileSync(
+      require("node:path").join(
+        __dirname,
+        "../.github/workflows/juejin-checkin.yml",
+      ),
+      "utf8",
+    );
+    assert.match(workflow, /cron: "0 22 \* \* \*"/);
+    assert.equal(tasks["workbuddy-cn"].schedule, "每天 09:17");
+    assert.equal(tasks.modelscope.schedule, "每天 09:17");
+    assert.equal(tasks["workbuddy-travel"].schedule, "09:17 派猫 · 15:17 领奖");
+    assert.equal(tasks.juejin.schedule, "每天 06:00");
+    assert.equal(tasks["stock-digest"].schedule, "周一至周五 08:30");
+    assert.equal(tasks["stock-digest"].scheduledToday, false);
+    assert.equal(tasks["workbuddy-travel"].scheduledToday, true);
+  });
+});
+
+test("执行日志按完成、待领奖、跳过和失败分别计数并保留账号隔离", async () => {
+  await withRouter(async ({ request, runRows }) => {
+    for (const [i, status] of [
+      "pending",
+      "inactive",
+      "skipped",
+      "already_done",
+    ].entries()) {
+      runRows.push({
+        id: 100 + i,
+        job: "daily:workbuddy-travel",
+        ownerId: 1,
+        success: true,
+        detail: status + ": 测试摘要",
+        createdAt: "2026-11-08T01:30:00.000Z",
+      });
+    }
+    for (const [result, total] of Object.entries({
+      completed: 3,
+      skipped: 2,
+      pending: 1,
+      failed: 2,
+    })) {
+      const { data } = await (
+        await request("/admin/logs?result=" + result + "&limit=1")
+      ).json();
+      assert.equal(data.total, total, result);
+      assert.equal(data.items.length, 1);
+      assert.equal(data.items[0].ownerId, 1);
+    }
+    const { data } = await (await request("/admin/tasks")).json();
+    assert.equal(
+      data.items.find((row) => row.id === "workbuddy-travel").lastRun.detail,
+      "测试摘要",
+    );
+    assert.equal((await request("/admin/logs?result=other")).status, 400);
   });
 });
 
@@ -390,6 +460,7 @@ test("旅行待领奖可以和签到当日已完成同时显示", async () => {
     const travel = data.items.find((item) => item.id === "workbuddy-travel");
     assert.equal(travel.pending, true);
     assert.equal(travel.lastRun.pending, true);
+    assert.equal(travel.lastSuccessAt, null);
     assert.equal(travel.todayCompleted, false);
     assert.equal(data.items[0].todayCompleted, true);
   });
