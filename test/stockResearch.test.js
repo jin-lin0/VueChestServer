@@ -474,6 +474,61 @@ test("indices use actual unadjusted index candles without labeling them qfq", as
   );
 });
 
+test("search returns Tencent A shares by Chinese name, initials and code", async () => {
+  const hints = new Map([
+    ["茅台", String.raw`sh~600519~\u8d35\u5dde\u8305\u53f0~gzmt~GP-A`],
+    ["payh", "sz~000001~平安银行~payh~GP-A"],
+    ["688981", "sh~688981~中芯国际~zxgj~GP-A-KCB"],
+  ]);
+  await withRouter(
+    async (url) => {
+      const query = new URL(url).searchParams.get("q");
+      return new Response(`v_hint="${hints.get(query) ?? "N"}"`);
+    },
+    async (get) => {
+      for (const [query, symbol, name] of [
+        ["茅台", "sh600519", "贵州茅台"],
+        ["payh", "sz000001", "平安银行"],
+        ["688981", "sh688981", "中芯国际"],
+      ]) {
+        const { data } = await (
+          await get(`/search?q=${encodeURIComponent(query)}`)
+        ).json();
+        assert.deepEqual(data, [
+          {
+            symbol,
+            market: symbol.slice(0, 2),
+            code: symbol.slice(2),
+            type: "stock",
+            name,
+          },
+        ]);
+      }
+      assert.deepEqual(await (await get("/search?q=nohit")).json(), {
+        success: true,
+        data: [],
+      });
+    },
+  );
+});
+
+test("search does not cache a malformed upstream response as no matches", async () => {
+  let calls = 0;
+  await withRouter(
+    async () =>
+      new Response(
+        ++calls === 1 ? "<html>Unavailable</html>" : 'v_hint="sz~300750~宁德时代~ndsd~GP-A"',
+      ),
+    async (get) => {
+      const failure = await get("/search?q=300750");
+      assert.equal(failure.status, 502);
+      assert.equal((await failure.json()).code, "UPSTREAM_ERROR");
+      const { data } = await (await get("/search?q=300750")).json();
+      assert.equal(data[0].symbol, "sz300750");
+    },
+  );
+});
+
 test("search preserves index and ETF markets and excludes unsupported types", async () => {
   await withRouter(
     async (url) => {

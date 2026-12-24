@@ -89,6 +89,14 @@ router.get("/quotes", async (req, res, next) => {
   }
 });
 
+function isSearchableType(type) {
+  // 腾讯用 GP-A 表示 A 股，部分板块另带后缀，如科创板 GP-A-KCB。
+  return (
+    ["GP", "GP-A", "ZS", "JJ", "ETF", "1"].includes(type) ||
+    type?.startsWith("GP-A-")
+  );
+}
+
 router.get("/search", async (req, res, next) => {
   try {
     const query = String(req.query.q || "")
@@ -102,9 +110,10 @@ router.get("/search", async (req, res, next) => {
           signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         },
       );
-      if (!response.ok) throw new Error(`腾讯搜索返回 ${response.status}`);
+      if (!response.ok) throw upstreamError(`腾讯搜索返回 ${response.status}`);
       const text = await response.text();
-      const hint = text.match(/v_hint="([^"]*)"/)?.[1] || "";
+      const hint = text.match(/\bv_hint\s*=\s*"([^"]*)"/)?.[1];
+      if (hint === undefined) throw upstreamError("腾讯搜索响应格式异常");
       return hint
         .split("^")
         .flatMap((row) => {
@@ -112,7 +121,7 @@ router.get("/search", async (req, res, next) => {
           if (
             !/^(sh|sz)$/.test(market) ||
             !/^\d{6}$/.test(code) ||
-            !["GP", "ZS", "JJ", "ETF", "1"].includes(type)
+            !isSearchableType(type)
           )
             return [];
           const name = (rawName || "").replace(
@@ -129,7 +138,7 @@ router.get("/search", async (req, res, next) => {
     });
     res.json({ success: true, data });
   } catch (error) {
-    next(error);
+    next(asUpstreamError(error));
   }
 });
 
