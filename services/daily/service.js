@@ -22,8 +22,8 @@ const DEFAULT_TASK_MS = 60000;
 
 // worker 任务只接受外部上报，服务器不直接执行，也不参与定时轮次。
 const WORKER_STATUSES = new Set(["success", "already_done", "skipped", "failed"]);
-// 服务器执行的适配器允许返回的终态（inactive = 上游活动未开放）。
-const SERVER_STATUSES = ["success", "already_done", "inactive"];
+// pending 代表本轮操作成功，但还有后续步骤，不写当日完成时间。
+const SERVER_STATUSES = ["success", "already_done", "inactive", "pending"];
 const COMPLETED_STATUSES = ["success", "already_done"];
 
 function dayKey(now, timeZone) {
@@ -96,10 +96,22 @@ function createDailyTaskService({
   taskMs = positiveInt(process.env.DAILY_TASK_TIMEOUT_MS, DEFAULT_TASK_MS),
   notify = notifyTaskFailure,
 }) {
-  async function execute(task, ownerId, deadline, { force = false } = {}) {
+  async function ensureSharedState(task, ownerId, enabled) {
+    await State.findOrCreate({
+      where: { id: accountId(ownerId, task.id) },
+      defaults: { ownerId, taskId: task.id, credentials: "", enabled },
+    });
+  }
+
+  async function execute(task, ownerId, deadline, options = {}) {
     const owner = requireOwnerId(ownerId);
-    const id = accountId(owner, task.id);
-    const configured = await State.findByPk(id, { attributes: ["id"] });
+    const source = task.credentialSource
+      ? findTask(task.credentialSource)
+      : task;
+    const id = accountId(owner, source.id);
+    const configured = await State.findByPk(id, {
+      attributes: ["id", "enabled"],
+    });
     if (!configured)
       return {
         task: task.id,
@@ -107,15 +119,57 @@ function createDailyTaskService({
         status: "unconfigured",
         summary: "未录入凭据，跳过",
       };
+    if (source === task) return executeTask(task, owner, deadline, options);
+
+    // 共用登录态的任务共用凭据行的租约，防止并发续期。完成日期只写各自的任务行。
+    const started = now();
+    const sharedDeadline = Math.min(deadline, started + taskMs);
+    const leaseToken = await claimLease(State, {
+      id,
+      leaseMs: leaseDuration(sharedDeadline - started),
+      now: started,
+      force: true,
+    });
+    if (!leaseToken)
+      return {
+        task: task.id,
+        ownerId: owner,
+        status: "skipped",
+        summary: "共用账号正在执行",
+      };
+    const sourceLease = { id, leaseToken };
+    try {
+      await ensureSharedState(task, owner, configured.enabled !== false);
+      return await executeTask(
+        task,
+        owner,
+        sharedDeadline,
+        options,
+        sourceLease,
+      );
+    } finally {
+      await releaseLease(State, sourceLease, { completed: false });
+    }
+  }
+
+  async function executeTask(
+    task,
+    owner,
+    deadline,
+    { force = false, collectOnly = false },
+    sourceLease,
+  ) {
+    const id = accountId(owner, task.id);
     const day = dayKey(now(), task.timeZone);
     // 单次执行的实际超时由「单任务上限」和「本轮剩余预算」共同决定；
     // 租约必须比它更长，否则任务还没结束就会被别的实例抢走。
-    const runMs = Math.max(1, Math.min(taskMs, deadline - now()));
+    const leaseStart = now();
+    const taskDeadline = Math.min(deadline, leaseStart + taskMs);
     const leaseToken = await claimLease(State, {
       id,
       day,
-      leaseMs: leaseDuration(runMs),
-      now: now(),
+      leaseMs: leaseDuration(taskDeadline - leaseStart),
+      now: leaseStart,
       force,
     });
     if (!leaseToken)
@@ -126,22 +180,27 @@ function createDailyTaskService({
         summary: "今日已完成或正在执行",
       };
     const owned = { id, leaseToken };
+    const credentialLease = sourceLease || owned;
+    const source = task.credentialSource
+      ? findTask(task.credentialSource)
+      : task;
     const started = now();
     const controller = new AbortController();
     let timer, result;
     try {
       const latest = await assertLeaseHeld(
         State,
-        owned,
+        credentialLease,
         now(),
         "任务锁已失效，已停止执行",
       );
-      if (now() >= deadline)
+      const runMs = taskDeadline - now();
+      if (runMs <= 0)
         throw new TaskError("本轮时间已耗尽，请稍后重试", "DAILY_TIMEOUT");
       const credentials = decryptCredentials(
         latest.credentials,
-        id,
-        task.id,
+        credentialLease.id,
+        source.id,
       );
       const timeout = new Promise((_, reject) => {
         timer = setTimeout(() => {
@@ -152,17 +211,19 @@ function createDailyTaskService({
       const running = Promise.resolve().then(() =>
         task.run({
           credentials,
+          day,
+          collectOnly,
           signal: controller.signal,
           saveCredentials: async (next) => {
             controller.signal.throwIfAborted();
             const encrypted = encryptCredentials(
-              task.validateCredentials(next),
-              id,
-              task.id,
+              source.validateCredentials(next),
+              credentialLease.id,
+              source.id,
             );
             const [saved] = await State.update(
               { credentials: encrypted },
-              { where: owned },
+              { where: credentialLease },
             );
             if (!saved)
               throw new TaskError(
@@ -222,9 +283,20 @@ function createDailyTaskService({
     return task;
   }
 
+  function credentialTask(taskId) {
+    const task = findTask(taskId);
+    if (task.credentialSource)
+      throw new TaskError(
+        "请在共用账号的主任务中管理凭据",
+        "DAILY_SHARED_CREDENTIALS",
+        400,
+      );
+    return task;
+  }
+
   async function configure(ownerId, taskId, value) {
     const owner = requireOwnerId(ownerId);
-    const task = findTask(taskId);
+    const task = credentialTask(taskId);
     const id = accountId(owner, task.id);
     const credentials = encryptCredentials(
       task.validateCredentials(value),
@@ -260,6 +332,14 @@ function createDailyTaskService({
           409,
         );
     }
+    for (const linked of registry.filter(
+      (item) => item.credentialSource === task.id,
+    )) {
+      await State.update(
+        { lastCompletedDate: null },
+        { where: { id: accountId(owner, linked.id) } },
+      );
+    }
     return { task: task.id, ownerId: owner, configured: true };
   }
 
@@ -269,7 +349,7 @@ function createDailyTaskService({
    */
   async function clear(ownerId, taskId) {
     const owner = requireOwnerId(ownerId);
-    const task = findTask(taskId);
+    const task = credentialTask(taskId);
     const id = accountId(owner, task.id);
     const [removed] = await State.destroy({
       where: {
@@ -301,7 +381,10 @@ function createDailyTaskService({
         400,
       );
     const id = accountId(owner, task.id);
-    const row = await State.findByPk(id, { attributes: ["id"] });
+    const row = await State.findByPk(
+      accountId(owner, task.credentialSource || task.id),
+      { attributes: ["id"] },
+    );
     if (!row)
       throw new TaskError(
         "该任务尚未配置凭据，无法启用",
@@ -309,6 +392,7 @@ function createDailyTaskService({
         400,
       );
     const on = enabled === true;
+    if (task.credentialSource) await ensureSharedState(task, owner, on);
     await State.update({ enabled: on }, { where: { id } });
     return { task: task.id, ownerId: owner, enabled: on };
   }
@@ -413,7 +497,11 @@ function createDailyTaskService({
    * 超管后台的「立即执行」：只跑一个任务，返回与 runAll 同形结果。
    * force=true 时忽略当日幂等，用于换号或联调后的主动复核。
    */
-  async function runOne(ownerId, taskId, { force = false } = {}) {
+  async function runOne(
+    ownerId,
+    taskId,
+    { force = false, collectOnly = false } = {},
+  ) {
     const owner = requireOwnerId(ownerId);
     const task = findTask(taskId);
     if (task.executor === "worker")
@@ -425,7 +513,10 @@ function createDailyTaskService({
     const deadline = now() + budgetMs;
     let result;
     try {
-      result = await execute(task, owner, deadline, { force: force === true });
+      result = await execute(task, owner, deadline, {
+        force: force === true,
+        collectOnly: task.collectLater === true && collectOnly === true,
+      });
     } catch (error) {
       result = {
         task: task.id,
@@ -444,63 +535,90 @@ function createDailyTaskService({
     };
   }
 
-  async function runAll() {
+  async function runAll({ collectOnly = false } = {}) {
     const deadline = now() + budgetMs;
     // 定时入口要跑所有超管已配置的账号；某站点完全没有配置时仍给出一条
     // unconfigured 结果，便于从 cron_runs/响应中看出「没配」而非「漏跑」。
     const slots = [];
     for (const task of registry) {
-      if (task.executor === "worker") continue;
+      if (task.executor === "worker" || (collectOnly && !task.collectLater))
+        continue;
       const rows = await State.findAll({
-        where: { taskId: task.id },
+        where: { taskId: task.credentialSource || task.id },
         attributes: ["ownerId", "enabled"],
         order: [["ownerId", "ASC"]],
       });
+      if (task.credentialSource && rows.length) {
+        // 已配置的老账号无需重复录入。首次运行前沿用主任务的开关。
+        const switches = await State.findAll({
+          where: { taskId: task.id },
+          attributes: ["ownerId", "enabled"],
+        });
+        const byOwner = new Map(
+          switches.map((row) => [row.ownerId, row.enabled]),
+        );
+        for (const row of rows) {
+          if ((byOwner.get(row.ownerId) ?? row.enabled) !== false)
+            slots.push({ task, ownerId: row.ownerId });
+        }
+        continue;
+      }
       if (rows.length === 0) slots.push({ task, ownerId: null });
       else
         for (const ownerId of enabledOwners(rows))
           slots.push({ task, ownerId });
     }
     const results = new Array(slots.length);
-    let cursor = 0;
+    // 相同账号的任务在队列内串行，避免签到和派猫争抢同一把登录态锁。
+    const groups = new Map();
+    slots.forEach(({ task, ownerId }, index) => {
+      const key = accountId(ownerId, task.credentialSource || task.id);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(index);
+    });
+    const queue = groups.values();
     // 并发 2 个账号：Vercel 函数内多个账号并行执行，同时给每个账号留出
     // 单任务超时预算；预算不足时后续账号以 deferred 结束、等手动补跑。
     async function worker() {
-      while (cursor < slots.length) {
-        const i = cursor++;
-        const slot = slots[i];
-        if (slot.ownerId === null) {
-          results[i] = {
-            task: slot.task.id,
-            status: "unconfigured",
-            summary: "未录入凭据，跳过",
-          };
-          continue;
-        }
-        if (deadline - now() < 5000) {
-          results[i] = {
-            task: slot.task.id,
-            ownerId: slot.ownerId,
-            status: "deferred",
-            summary: "本轮时间预算不足，请手动补跑",
-          };
-          continue;
-        }
-        try {
-          results[i] = await execute(slot.task, slot.ownerId, deadline);
-        } catch (error) {
-          results[i] = {
-            task: slot.task.id,
-            ownerId: slot.ownerId,
-            status: "failed",
-            summary: safeSummary(error),
-          };
-          await notify({
-            ownerId: slot.ownerId,
-            task: slot.task,
-            summary: results[i].summary,
-          });
-        }
+      for (const group of queue) {
+        for (const i of group) await runSlot(i);
+      }
+    }
+    async function runSlot(i) {
+      const slot = slots[i];
+      if (slot.ownerId === null) {
+        results[i] = {
+          task: slot.task.id,
+          status: "unconfigured",
+          summary: "未录入凭据，跳过",
+        };
+        return;
+      }
+      if (deadline - now() < 5000) {
+        results[i] = {
+          task: slot.task.id,
+          ownerId: slot.ownerId,
+          status: "deferred",
+          summary: "本轮时间预算不足，请手动补跑",
+        };
+        return;
+      }
+      try {
+        results[i] = await execute(slot.task, slot.ownerId, deadline, {
+          collectOnly,
+        });
+      } catch (error) {
+        results[i] = {
+          task: slot.task.id,
+          ownerId: slot.ownerId,
+          status: "failed",
+          summary: safeSummary(error),
+        };
+        await notify({
+          ownerId: slot.ownerId,
+          task: slot.task,
+          summary: results[i].summary,
+        });
       }
     }
     await Promise.all([worker(), worker()]);

@@ -5,6 +5,7 @@ const {
   encryptCredentials,
   decryptCredentials,
   encryptionKey,
+  TaskError,
 } = require("../utils/taskCredentials");
 const { createDailyTaskService, dayKey } = require("../services/daily");
 const workbuddy = require("../services/daily/workbuddy");
@@ -382,7 +383,7 @@ function fixture(run, count = 1) {
     findAll: async ({ where }) =>
       rows
         .filter((row) => row.taskId === where.taskId)
-        .map((row) => ({ ownerId: row.ownerId })),
+        .map((row) => ({ ownerId: row.ownerId, enabled: row.enabled })),
     update: async (values, { where }) => {
       const matched = rows.filter((row) => matches(row, where));
       matched.forEach((row) => Object.assign(row, values));
@@ -787,4 +788,142 @@ test("同一站点的多个超管凭据互相隔离，定时轮次逐个执行",
   await f.service.clear(1, "0");
   assert.equal(f.rows.length, 1);
   assert.equal(f.rows[0].ownerId, 2);
+});
+
+function sharedFixture(checkin, travel) {
+  const f = fixture(checkin);
+  f.deps.registry.push({
+    id: "travel",
+    credentialSource: "0",
+    timeZone: "Asia/Shanghai",
+    collectLater: true,
+    run: travel,
+  });
+  return f;
+}
+
+test("共用凭据的任务顺序执行，下午只领奖，签到和旅行各自按日去重", async (t) => {
+  key(t);
+  const fresh = { accessToken: token("test-user", "b"), refreshToken: "new" };
+  const events = [];
+  const f = sharedFixture(
+    async ({ saveCredentials }) => {
+      events.push("签到");
+      await saveCredentials(fresh);
+      return { status: "success", summary: "签到成功" };
+    },
+    async ({ credentials: value, collectOnly }) => {
+      assert.deepEqual(value, fresh);
+      events.push(collectOnly ? "领奖" : "派出");
+      return collectOnly
+        ? { status: "success", summary: "已领取" }
+        : { status: "pending", summary: "在途" };
+    },
+  );
+  const morning = await f.service.runAll();
+  assert.deepEqual(
+    morning.results.map((r) => r.status),
+    ["success", "pending"],
+  );
+  assert.ok(f.rows[0].lastCompletedDate);
+  assert.equal(f.rows[1].lastCompletedDate, null);
+  assert.equal(f.rows[1].credentials, "");
+  const afternoon = await f.service.runAll({ collectOnly: true });
+  assert.deepEqual(
+    afternoon.results.map((r) => r.task),
+    ["travel"],
+  );
+  assert.equal(f.rows[1].lastCompletedDate, f.rows[0].lastCompletedDate);
+  assert.ok(f.rows.every((r) => !r.leaseToken));
+  await f.service.runAll({ collectOnly: true });
+  await f.service.runAll();
+  assert.deepEqual(events, ["签到", "派出", "领奖"]);
+  assert.deepEqual(
+    f.logs.map((r) => r.job),
+    ["daily:0", "daily:travel", "daily:travel"],
+  );
+  assert.ok(f.logs[1].detail.startsWith("pending: "));
+});
+
+test("旅行与签到不能并发续期，共享凭据按原账号加密写回", async (t) => {
+  key(t);
+  const fresh = { accessToken: token("test-user", "b"), refreshToken: "new" };
+  let f;
+  f = sharedFixture(
+    () => assert.fail("共用租约时不能同时签到"),
+    async ({ saveCredentials }) => {
+      const other = createDailyTaskService(f.deps);
+      const concurrent = await other.runOne(1, "0", { force: true });
+      assert.equal(concurrent.results[0].status, "skipped");
+      await assert.rejects(() => other.clear(1, "0"), { code: "DAILY_BUSY" });
+      await assert.rejects(() => other.configure(1, "0", fresh), {
+        code: "DAILY_BUSY",
+      });
+      await saveCredentials(fresh);
+      return { status: "success", summary: "已领取" };
+    },
+  );
+  const result = await f.service.runOne(1, "travel");
+  assert.equal(result.success, true);
+  assert.deepEqual(
+    decryptCredentials(f.rows[0].credentials, "1:0", "0"),
+    fresh,
+  );
+  assert.equal(f.rows[0].lastCompletedDate, null);
+  assert.ok(f.rows[1].lastCompletedDate);
+  await f.service.configure(1, "0", credentials);
+  assert.equal(f.rows[1].lastCompletedDate, null);
+});
+
+test("派猫可独立暂停，不能通过派猫接口改写凭据，清除主凭据后不执行", async (t) => {
+  key(t);
+  const f = sharedFixture(
+    async () => ({ status: "already_done", summary: "已签" }),
+    () => assert.fail("已暂停或未配置"),
+  );
+  await f.service.setEnabled(1, "travel", false);
+  const round = await f.service.runAll();
+  assert.deepEqual(
+    round.results.map((r) => r.task),
+    ["0"],
+  );
+  assert.deepEqual((await f.service.runAll({ collectOnly: true })).results, []);
+  await assert.rejects(() => f.service.configure(1, "travel", credentials), {
+    code: "DAILY_SHARED_CREDENTIALS",
+  });
+  await assert.rejects(() => f.service.clear(1, "travel"), {
+    code: "DAILY_SHARED_CREDENTIALS",
+  });
+  await f.service.clear(1, "0");
+  const manual = await f.service.runOne(1, "travel");
+  assert.equal(manual.results[0].status, "unconfigured");
+  assert.equal(
+    (await f.service.runAll({ collectOnly: true })).results[0].status,
+    "unconfigured",
+  );
+  await assert.rejects(() => f.service.setEnabled(1, "travel", true), {
+    code: "DAILY_UNCONFIGURED",
+  });
+});
+
+test("共用账号初始沿用签到开关，旅行失败不清除签到成功状态", async (t) => {
+  key(t);
+  const f = sharedFixture(
+    async () => ({ status: "success", summary: "签到成功" }),
+    async () => {
+      throw new TaskError("派猫失败");
+    },
+  );
+  await f.service.setEnabled(1, "0", false);
+  assert.deepEqual((await f.service.runAll()).results, []);
+  await f.service.setEnabled(1, "0", true);
+  const round = await f.service.runAll();
+  assert.equal(round.success, false);
+  assert.deepEqual(
+    round.results.map((r) => r.status),
+    ["success", "failed"],
+  );
+  assert.ok(f.rows[0].lastCompletedDate);
+  assert.equal(f.rows[1].lastCompletedDate, null);
+  assert.ok(f.rows.every((r) => !r.leaseToken));
 });

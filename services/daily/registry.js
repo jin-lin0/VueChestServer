@@ -1,4 +1,6 @@
 const workbuddy = require("./workbuddy");
+const workbuddyTravel = require("./workbuddyTravel");
+const modelscope = require("./modelscope");
 const juejin = require("./juejin");
 const stockDigest = require("./stockDigest");
 
@@ -8,7 +10,7 @@ const stockDigest = require("./stockDigest");
  * - worker：需要浏览器，由外部 worker 执行后上报结果
  * - global：全局任务，没有账号凭据，有自己的执行入口（如 Vercel cron）
  */
-const tasks = [workbuddy, juejin];
+const tasks = [workbuddy, workbuddyTravel, modelscope, juejin];
 const globalTasks = [stockDigest];
 
 module.exports = { tasks, globalTasks };

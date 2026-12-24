@@ -6,6 +6,7 @@ async function withRouter(run) {
   const previousSecret = process.env.CRON_SECRET;
   process.env.CRON_SECRET = "test-cron-secret";
   let executions = 0;
+  const rounds = [];
   const configurations = [];
   const reports = [];
   const previous = new Map();
@@ -28,8 +29,9 @@ async function withRouter(run) {
           configurations.push({ ownerId, task, value });
           return { task, ownerId, configured: true };
         },
-        runAll: async () => {
+        runAll: async (options) => {
           executions++;
+          rounds.push(options);
           return { success: true, results: [] };
         },
         workerCredentials: async () => {
@@ -74,6 +76,7 @@ async function withRouter(run) {
   try {
     await run({
       executions: () => executions,
+      rounds,
       configurations,
       reports,
       request: (path, options) =>
@@ -134,6 +137,22 @@ test("普通访问、管理员令牌和缺失 Cron 密钥都不能执行", async
       401,
     );
     assert.equal(executions(), 0);
+  }));
+
+test("下午的领奖入口需要 Cron 密钥，仅运行收取轮次", async () =>
+  withRouter(async ({ request, rounds }) => {
+    assert.equal((await request("/collect")).status, 401);
+    const result = await request("/collect", {
+      headers: { Authorization: "Bearer test-cron-secret" },
+    });
+    assert.equal(result.status, 200);
+    assert.deepEqual(rounds, [{ collectOnly: true }]);
+    assert.ok(
+      require("../vercel.json").crons.some(
+        (item) =>
+          item.path === "/api/daily/collect" && item.schedule === "17 7 * * *",
+      ),
+    );
   }));
 
 test("非 ASCII 错误密钥按字节比较并拒绝，不抛异常", async () =>

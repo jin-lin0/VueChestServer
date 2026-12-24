@@ -40,6 +40,12 @@ async function run(req, res) {
 // 个人运维入口：定时触发和手动补跑都只使用 Cron 密钥。
 router.route("/run").get(cronAuth, run).post(cronAuth, run);
 
+// 只收取已到达的旅行奖励，不重复签到或派出。
+router.get("/collect", cronAuth, async (req, res) => {
+  const result = await service.runAll({ collectOnly: true });
+  res.status(result.success ? 200 : 502).json(result);
+});
+
 // 机器写入凭据；与定时入口使用同一运维密钥。读取只开放给 worker 任务，见下方 GET。
 // 多超管模式下必须用 ownerId 指明凭据归属，
 // 日常使用请优先走下面的超管后台接口。
@@ -81,6 +87,7 @@ function serializeRun(row) {
   return {
     id: row.id,
     success: row.success,
+    pending: row.detail?.startsWith("pending: ") === true,
     ownerId: row.ownerId ?? null,
     durationMs: row.durationMs,
     detail: row.detail,
@@ -101,6 +108,9 @@ function taskMeta(task) {
           ? "global"
           : "server",
     requiresCredentials: task.requiresCredentials !== false,
+    credentialSourceName: task.credentialSource
+      ? findTask(task.credentialSource).name
+      : undefined,
     credentialFields: Array.isArray(task.credentialFields)
       ? task.credentialFields.map((field) => ({ ...field }))
       : [],
@@ -183,34 +193,49 @@ router.get("/admin/tasks", authMiddleware, superAdminOnly, async (req, res) => {
       // 全局任务的结果没有归属超管（cron 触发时不存在 owner），只按 job 查。
       const global = task.requiresCredentials === false;
       const runWhere = global ? { job } : { job, ownerId };
-      const [state, lastRun, lastSuccess, lastFailure] = await Promise.all([
-        State.findByPk(accountId(ownerId, task.id), {
-          attributes: ["id", "enabled", "lastCompletedDate", "leaseUntil"],
-        }),
-        Run.findOne({ where: runWhere, order: [["id", "DESC"]] }),
-        Run.findOne({
-          where: { ...runWhere, success: true },
-          order: [["id", "DESC"]],
-        }),
-        Run.findOne({
-          where: { ...runWhere, success: false },
-          order: [["id", "DESC"]],
-        }),
-      ]);
+      const [state, lastRun, lastSuccess, lastFailure, source] =
+        await Promise.all([
+          State.findByPk(accountId(ownerId, task.id), {
+            attributes: ["id", "enabled", "lastCompletedDate", "leaseUntil"],
+          }),
+          Run.findOne({ where: runWhere, order: [["id", "DESC"]] }),
+          Run.findOne({
+            where: { ...runWhere, success: true },
+            order: [["id", "DESC"]],
+          }),
+          Run.findOne({
+            where: { ...runWhere, success: false },
+            order: [["id", "DESC"]],
+          }),
+          task.credentialSource
+            ? State.findByPk(accountId(ownerId, task.credentialSource), {
+                attributes: ["id", "enabled", "leaseUntil"],
+              })
+            : null,
+        ]);
       const today = dayKey(Date.now(), task.timeZone);
+      const configured = global || !!(task.credentialSource ? source : state);
       // 全局任务没有 lastCompletedDate：以最近一次成功记录的业务日期判断今日是否已执行。
       const todayCompleted = global
-        ? !!lastRun?.success && dayKey(lastRun.createdAt, task.timeZone) === today
-        : !!state?.lastCompletedDate && state.lastCompletedDate === today;
+        ? !!lastRun?.success &&
+          dayKey(lastRun.createdAt, task.timeZone) === today
+        : configured && state?.lastCompletedDate === today;
       return {
         ...taskMeta(task),
         ownerId,
-        // 全局任务没有凭据，恒为"可执行"；普通任务是否配置取决于有没有状态行。
-        configured: global ? true : !!state,
-        enabled: state?.enabled !== false,
+        configured,
+        enabled: state?.enabled ?? source?.enabled ?? true,
         running: !!(
-          state?.leaseUntil && new Date(state.leaseUntil).getTime() > Date.now()
+          (state?.leaseUntil &&
+            new Date(state.leaseUntil).getTime() > Date.now()) ||
+          (source?.leaseUntil &&
+            new Date(source.leaseUntil).getTime() > Date.now())
         ),
+        pending:
+          configured &&
+          !todayCompleted &&
+          lastRun?.detail?.startsWith("pending: ") === true &&
+          dayKey(lastRun.createdAt, task.timeZone) === today,
         todayCompleted,
         lastCompletedDate: global
           ? todayCompleted
@@ -291,6 +316,9 @@ router.post(
     } else {
       data = await service.runOne(req.user.id, task.id, {
         force: req.body?.force === true,
+        ...(task.collectLater && req.body?.collectOnly === true
+          ? { collectOnly: true }
+          : {}),
       });
     }
     // 请求本身成功，单个任务的执行结果放在 data.success 中，避免前端

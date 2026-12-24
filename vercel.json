@@ -27,6 +27,10 @@
     {
       "path": "/api/daily/run",
       "schedule": "17 1 * * *"
+    },
+    {
+      "path": "/api/daily/collect",
+      "schedule": "17 7 * * *"
     }
   ]
 }

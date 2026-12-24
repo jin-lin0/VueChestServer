@@ -231,7 +231,12 @@ async function withRouter(run) {
     "../models/dailyTaskState": State,
     "../models/cronRun": Run,
     "../services/daily": {
-      tasks: [task, unconfiguredTask],
+      tasks: [
+        task,
+        unconfiguredTask,
+        require("../services/daily/workbuddyTravel"),
+        require("../services/daily/modelscope"),
+      ],
       globalTasks: [
         {
           id: "stock-digest",
@@ -359,6 +364,52 @@ test("任务列表只返回状态与字段元数据，不泄露凭据", async ()
     const unconfigured = body.data.items.find((row) => row.id === "juejin");
     assert.equal(unconfigured.configured, false);
     assert.equal(unconfigured.enabled, true);
+    const ms = body.data.items.find((row) => row.id === "modelscope");
+    assert.equal(ms.configured, false);
+    assert.equal(ms.credentialFields[0].type, "password");
+    const travel = body.data.items.find((row) => row.id === "workbuddy-travel");
+    assert.equal(travel.configured, true);
+    assert.equal(travel.credentialSourceName, task.name);
+    assert.equal(travel.todayCompleted, false);
+    assert.deepEqual(travel.credentialFields, []);
+  });
+});
+
+test("旅行待领奖可以和签到当日已完成同时显示", async () => {
+  await withRouter(async ({ request, runRows }) => {
+    runRows.push({
+      id: 21,
+      job: "daily:workbuddy-travel",
+      ownerId: 1,
+      success: true,
+      durationMs: 100,
+      detail: "pending: 猫咪已出发",
+      createdAt: "2026-11-08T01:30:00.000Z",
+    });
+    const { data } = await (await request("/admin/tasks")).json();
+    const travel = data.items.find((item) => item.id === "workbuddy-travel");
+    assert.equal(travel.pending, true);
+    assert.equal(travel.lastRun.pending, true);
+    assert.equal(travel.todayCompleted, false);
+    assert.equal(data.items[0].todayCompleted, true);
+  });
+});
+
+test("后台检查旅行奖励仅传入领奖选项", async () => {
+  await withRouter(async ({ request, executed }) => {
+    const response = await request("/admin/tasks/workbuddy-travel/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ collectOnly: true }),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(executed, [
+      {
+        ownerId: 1,
+        id: "workbuddy-travel",
+        options: { force: false, collectOnly: true },
+      },
+    ]);
   });
 });
 

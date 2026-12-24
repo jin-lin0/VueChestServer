@@ -205,7 +205,8 @@ curl -X POST https://<domain>/api/stock-digest/run -H "Authorization: Bearer $CR
 
 | 接口 | 用途 |
 | --- | --- |
-| `GET /api/daily/run` | Vercel 每日触发 |
+| `GET /api/daily/run` | 每日北京时间 09:17 运行服务端任务 |
+| `GET /api/daily/collect` | 每日北京时间 15:17 检查并领取已到站的旅行奖励 |
 | `POST /api/daily/run` | 手动补跑 |
 | `PUT /api/daily/credentials/:task` | 机器写入凭据，只写不读；body 需带 `ownerId` |
 | `GET /api/daily/credentials/:task` | 仅 worker 执行型任务可读，供外部 worker 取凭据 |
@@ -252,7 +253,11 @@ pnpm login workbuddy-cn --dry-run         # 只打印凭据，不改数据库
 
 结果在 `results` 中，并带 `ownerId` 区分归属：`success` / `already_done` 表示上游确认已签；`unconfigured` 表示未录入；`inactive` 表示活动未开放；`failed` / `deferred` 表示失败或预算不足。部分失败时返回 502，其他任务继续执行；Vercel 不会自动重试失败的 Cron。脱敏执行摘要存入 `cron_runs`。
 
-当前接入 WorkBuddy 国内版（服务器直连）与掘金（worker 执行）。WorkBuddy 不包含活跃模拟、对话或其他成长任务；新增站点时实现凭据校验与签到适配器并加入任务清单即可。
+### 魔搭与 WorkBuddy 派猫（服务器执行）
+
+- 魔搭国内站（`modelscope`）在超管后台录入[个人访问令牌](https://modelscope.cn/my/access/token)（`ms-` 开头，字段名 `token`）。按北京时间核对当天登录收入，合并绑定阿里云的额外奖励。只查询登录信息、魔粒账单和余额。
+- 派猫旅行（`workbuddy-travel`）复用同一超管的 `workbuddy-cn` 凭据。首次运行前沿用签到开关，之后可独立暂停。清除 WorkBuddy 凭据后两项任务都会停止运行。
+- 早上先领取已到站的奖励，再按当日名额派猫。旅行中记为 `pending`，不计入今日完成。下午和后台的「检查奖励」只查状态、领取到站奖励。若下午仍在途中，下次日常执行会再检查。需要账号已拥有猫咪，任务不会自动领养、抽奖或消费积分。
 
 ### 掘金（worker 执行）
 
@@ -286,7 +291,7 @@ GitHub 仓库里配 Variable `DAILY_SERVER` 和 Secret `CRON_SECRET`，
 | `PUT /api/daily/admin/credentials/:task` | `super_admin` | 保存或替换凭据 |
 | `DELETE /api/daily/admin/credentials/:task` | `super_admin` | 清除凭据（停用任务） |
 | `PUT /api/daily/admin/tasks/:task/enabled` | `super_admin` | 暂停/恢复定时执行，body `{"enabled":false}` |
-| `POST /api/daily/admin/tasks/:task/run` | `super_admin` | 单任务立即执行，body 可传 `{"force":true}` |
+| `POST /api/daily/admin/tasks/:task/run` | `super_admin` | 单任务立即执行，可传 `{"force":true}`。派猫任务传 `{"collectOnly":true}` 时只检查并领取奖励 |
 | `GET /api/daily/admin/logs` | `super_admin` | 执行日志，支持 `task`、`success`、`limit`、`offset` |
 | `GET /api/daily/admin/audits` | `super_admin` | 配置操作审计，支持 `task`、`limit`、`offset` |
 
@@ -364,7 +369,7 @@ pnpm run dev
 <details>
 <summary>第三方参考与许可</summary>
 
-WorkBuddy 国内版签到适配参考了 [L0NE-6/WorkBuddy-Daily](https://github.com/L0NE-6/WorkBuddy-Daily) 的接口流程，使用 Node.js 重新实现。
+WorkBuddy 签到、派猫旅行和魔搭登录奖励的接口流程参考了 [WorkBuddy-Daily](https://github.com/L0NE-6/WorkBuddy-Daily) 和 [ModelScope-Daily](https://github.com/L0NE-6/ModelScope-Daily)，使用 Node.js 独立实现。
 
 MIT License
 
