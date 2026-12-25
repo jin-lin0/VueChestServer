@@ -392,7 +392,7 @@ function fixture(run, count = 1) {
     destroy: async ({ where }) => {
       const matched = rows.filter((row) => matches(row, where));
       for (const row of matched) rows.splice(rows.indexOf(row), 1);
-      return [matched.length];
+      return matched.length;
     },
   };
   const deps = {
@@ -407,6 +407,37 @@ function fixture(run, count = 1) {
   };
   return { rows, logs, deps, service: createDailyTaskService(deps) };
 }
+
+test("新令牌验证失败不覆盖已有凭据，也不保存新账号", async (t) => {
+  key(t);
+  const f = fixture(async () => assert.fail("验证时不能领取"));
+  const original = f.rows[0].credentials;
+  f.deps.registry[0].verifyCredentials = async ({ credentials }) => {
+    assert.equal(credentials.accessToken, "invalid");
+    throw new TaskError("登录失效", "DAILY_AUTH");
+  };
+  for (const owner of [1, 2]) {
+    await assert.rejects(f.service.configure(owner, "0", { accessToken: "invalid" }), { code: "DAILY_AUTH" });
+  }
+  assert.equal(f.rows.length, 1);
+  assert.equal(f.rows[0].credentials, original);
+  assert.equal(f.logs.length, 0);
+});
+
+test("需官网验证时释放租约、不标记完成，手动核对后恢复当天幂等", async (t) => {
+  key(t);
+  let checked = false;
+  const f = fixture(async () => ({status: checked ? "already_done" : "manual", summary: "核对结果"}));
+  const result = await f.service.runAll();
+  assert.equal(result.success, true);
+  assert.equal(result.results[0].status, "manual");
+  assert.equal(f.rows[0].lastCompletedDate, null);
+  assert.equal(f.rows[0].leaseToken, null);
+  assert.match(f.logs[0].detail, /^manual: /);
+  checked = true;
+  assert.equal((await f.service.runOne(1, "0")).results[0].status, "already_done");
+  assert.equal((await f.service.runAll()).results[0].status, "skipped");
+});
 
 test("整轮调度仅批量读取一次账号开关，不加载凭据", async (t) => {
   key(t);

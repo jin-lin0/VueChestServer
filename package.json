@@ -31,7 +31,8 @@
     "mysql2": "^3.14.0",
     "on-headers": "^1.1.0",
     "resend": "^6.16.0",
-    "sequelize": "^6.35.1"
+    "sequelize": "^6.35.1",
+    "undici": "^6.29.2"
   },
   "devDependencies": {
     "nodemon": "^3.0.2"

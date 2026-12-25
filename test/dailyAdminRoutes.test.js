@@ -195,7 +195,7 @@ async function withRouter(run) {
             job: row.job, latestId: row.id, completedId: null, failedId: null,
           };
           if (!row.success) current.failedId ??= row.id;
-          else if (!/^(pending|inactive|skipped): /.test(row.detail))
+          else if (!/^(pending|manual|inactive|skipped): /.test(row.detail))
             current.completedId ??= row.id;
           groups.set(row.job, current);
         }
@@ -260,6 +260,7 @@ async function withRouter(run) {
         require("../services/daily/lingxi"),
         require("../services/daily/lobsterai"),
         require("../services/daily/teleagent"),
+        ...require("../services/daily/newApi"),
       ],
       globalTasks: [
         {
@@ -421,7 +422,7 @@ test("任务列表只查三批，复用凭据状态，按归属与任务挑选�
     }
     runRows.push({ id: 15, job: "daily:apifuli", ownerId: 2, success: false, detail: "其他账号" });
     const { data } = await (await request("/admin/tasks")).json();
-    assert.equal(data.items.length, 11);
+    assert.equal(data.items.length, 17);
     assert.deepEqual(listReads.map((read) => read.type), ["states", "groups", "runs"]);
     assert.deepEqual(listReads[0].attributes, ["id", "enabled", "lastCompletedDate", "leaseUntil"]);
     assert.equal(new Set(listReads[0].where.id[Op.in]).size, data.items.length);
@@ -466,6 +467,17 @@ test("后台展示的北京时间与两个调度器的计划一致，周日不�
     assert.match(workflow, /cron: "0 22 \* \* \*"/);
     assert.equal(tasks["workbuddy-cn"].schedule, "每天 09:17");
     assert.equal(tasks.modelscope.schedule, "每天 09:17");
+    const sites = Object.values(tasks).filter(item => item.id.startsWith("newapi-"));
+    assert.equal(sites.length, 6);
+    assert.deepEqual(sites.filter(item => item.site.manualCheckin).map(item => item.id), ["newapi-bytejump"]);
+    for (const item of sites) {
+      assert.equal(item.executor, "server");
+      assert.equal(item.schedule, "每天 09:17");
+      assert.equal(item.configured, false);
+      assert.match(item.site.href, /^https:\/\/[^/]+\/wallet$/);
+      assert.equal(new URL(item.site.href).origin, new URL(item.site.credentialHref).origin);
+      assert.deepEqual(item.credentialFields.map(f => [f.key, f.type, f.required]), [["accessToken", "password", true]]);
+    }
     for (const [id, keys] of Object.entries({
       apifuli: ["accessToken", "refreshToken"],
       xingchi: ["accessToken", "refreshToken"],
@@ -494,12 +506,13 @@ test("后台展示的北京时间与两个调度器的计划一致，周日不�
   });
 });
 
-test("执行日志按完成、待领奖、跳过和失败分别计数并保留账号隔离", async () => {
+test("执行日志按完成、待领奖、待验证、跳过和失败分别计数并保留账号隔离", async () => {
   await withRouter(async ({ request, runRows }) => {
     for (const [i, status] of [
       "pending",
       "inactive",
       "skipped",
+      "manual",
       "already_done",
     ].entries()) {
       runRows.push({
@@ -514,6 +527,7 @@ test("执行日志按完成、待领奖、跳过和失败分别计数并保留�
     for (const [result, total] of Object.entries({
       completed: 3,
       skipped: 2,
+      manual: 1,
       pending: 1,
       failed: 2,
     })) {
@@ -530,6 +544,23 @@ test("执行日志按完成、待领奖、跳过和失败分别计数并保留�
       "测试摘要",
     );
     assert.equal((await request("/admin/logs?result=other")).status, 400);
+  });
+});
+
+test("新站点待验证不计入已完成或派猫待领奖", async () => {
+  await withRouter(async ({ request, runRows, stateRows }) => {
+    stateRows.push({ id: "1:newapi-bytejump", enabled: true });
+    runRows.push({
+      id: 37, job: "daily:newapi-bytejump", ownerId: 1, success: true, durationMs: 120,
+      detail: "manual: 请在官网完成验证", createdAt: "2026-11-08T01:30:00.000Z",
+    });
+    const { data } = await (await request("/admin/tasks")).json();
+    const item = data.items.find(row => row.id === "newapi-bytejump");
+    assert.equal(item.lastRun.status, "manual");
+    assert.equal(item.todayCompleted, false);
+    assert.equal(item.pending, false);
+    assert.equal(item.lastSuccessAt, null);
+    assert.equal(item.lastFailureAt, null);
   });
 });
 

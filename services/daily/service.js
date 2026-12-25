@@ -22,8 +22,8 @@ const DEFAULT_TASK_MS = 60000;
 
 // worker 任务只接受外部上报，服务器不直接执行，也不参与定时轮次。
 const WORKER_STATUSES = new Set(["success", "already_done", "skipped", "failed"]);
-// pending 代表本轮操作成功，但还有后续步骤，不写当日完成时间。
-const SERVER_STATUSES = ["success", "already_done", "inactive", "pending"];
+// pending 等待领奖，manual 等待用户到站点完成验证，都不写当日完成时间。
+const SERVER_STATUSES = ["success", "already_done", "inactive", "pending", "manual"];
 const COMPLETED_STATUSES = ["success", "already_done"];
 
 function dayKey(now, timeZone) {
@@ -298,11 +298,10 @@ function createDailyTaskService({
     const owner = requireOwnerId(ownerId);
     const task = credentialTask(taskId);
     const id = accountId(owner, task.id);
-    const credentials = encryptCredentials(
-      task.validateCredentials(value),
-      id,
-      task.id,
-    );
+    const validated = task.validateCredentials(value);
+    const credentials = encryptCredentials(validated, id, task.id);
+    // 校验新凭据期间不占用数据库连接，校验失败保留原配置。
+    if (task.verifyCredentials) await task.verifyCredentials({ credentials: validated });
     const [, created] = await State.findOrCreate({
       where: { id },
       defaults: { ownerId: owner, taskId: task.id, credentials },
@@ -351,7 +350,7 @@ function createDailyTaskService({
     const owner = requireOwnerId(ownerId);
     const task = credentialTask(taskId);
     const id = accountId(owner, task.id);
-    const [removed] = await State.destroy({
+    const removed = await State.destroy({
       where: {
         id,
         [Op.or]: [

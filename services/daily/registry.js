@@ -4,6 +4,7 @@ const modelscope = require("./modelscope");
 const apifuli = require("./apifuli");
 const xingchi = require("./xingchi");
 const minimax = require("./minimax");
+const newApiTasks = require("./newApi");
 const lingxi = require("./lingxi");
 const lobsterai = require("./lobsterai");
 const teleagent = require("./teleagent");
@@ -26,6 +27,7 @@ const tasks = [
   lingxi,
   lobsterai,
   teleagent,
+  ...newApiTasks,
   juejin,
 ];
 const globalTasks = [stockDigest];

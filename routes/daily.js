@@ -87,12 +87,12 @@ router.post("/report", cronAuth, async (req, res) => {
 });
 
 const SKIPPED_STATUSES = ["inactive", "skipped"];
-const INCOMPLETE_STATUSES = ["pending", ...SKIPPED_STATUSES];
+const INCOMPLETE_STATUSES = ["pending", "manual", ...SKIPPED_STATUSES];
 
 function serializeRun(row) {
   if (!row) return null;
   const prefix =
-    /^(success|already_done|pending|failed|inactive|skipped): /.exec(
+    /^(success|already_done|pending|manual|failed|inactive|skipped): /.exec(
       row.detail,
     );
   const status = row.success ? prefix?.[1] || "success" : "failed";
@@ -108,11 +108,12 @@ function serializeRun(row) {
   };
 }
 
-// 按执行阶段过滤后再分页。待领奖和跳过都没有报错，但不计入已完成。
+// 待领奖、待验证和跳过都没有报错，但不计入已完成。
 function resultFilter(result) {
   if (result === "failed") return { success: false };
   const startsWith = (key) => ({ detail: { [Op.like]: `${key}: %` } });
-  if (result === "pending") return { success: true, ...startsWith("pending") };
+  if (result === "pending" || result === "manual")
+    return { success: true, ...startsWith(result) };
   if (result === "skipped")
     return { success: true, [Op.or]: SKIPPED_STATUSES.map(startsWith) };
   if (result === "completed")
@@ -153,6 +154,7 @@ function taskMeta(task) {
   return {
     id: task.id,
     name: task.name,
+    ...(task.site && { site: task.site }),
     description: task.description || "",
     timeZone: task.timeZone,
     executor:
