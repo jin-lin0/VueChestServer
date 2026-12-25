@@ -255,6 +255,8 @@ async function withRouter(run) {
         require("../services/daily/workbuddyTravel"),
         require("../services/daily/modelscope"),
         require("../services/daily/apifuli"),
+        require("../services/daily/xingchi"),
+        require("../services/daily/minimax"),
         require("../services/daily/lingxi"),
         require("../services/daily/lobsterai"),
         require("../services/daily/teleagent"),
@@ -403,7 +405,7 @@ test("任务列表只返回状态与字段元数据，不泄露凭据", async ()
   });
 });
 
-test("九个任务只查三批，复用凭据状态，按归属与任务挑选记录", async () => {
+test("任务列表只查三批，复用凭据状态，按归属与任务挑选记录", async () => {
   await withRouter(async ({ request, runRows, stateRows, listReads }) => {
     Object.assign(stateRows[0], { enabled: false, leaseUntil: new Date(Date.now() + 60000) });
     stateRows.push({ id: "2:apifuli", enabled: true });
@@ -419,7 +421,7 @@ test("九个任务只查三批，复用凭据状态，按归属与任务挑选�
     }
     runRows.push({ id: 15, job: "daily:apifuli", ownerId: 2, success: false, detail: "其他账号" });
     const { data } = await (await request("/admin/tasks")).json();
-    assert.equal(data.items.length, 9);
+    assert.equal(data.items.length, 11);
     assert.deepEqual(listReads.map((read) => read.type), ["states", "groups", "runs"]);
     assert.deepEqual(listReads[0].attributes, ["id", "enabled", "lastCompletedDate", "leaseUntil"]);
     assert.equal(new Set(listReads[0].where.id[Op.in]).size, data.items.length);
@@ -466,6 +468,8 @@ test("后台展示的北京时间与两个调度器的计划一致，周日不�
     assert.equal(tasks.modelscope.schedule, "每天 09:17");
     for (const [id, keys] of Object.entries({
       apifuli: ["accessToken", "refreshToken"],
+      xingchi: ["accessToken", "refreshToken"],
+      minimax: [],
       "wps-lingxi": ["wps_sid"],
       lobsterai: ["accessToken", "refreshToken"],
       teleagent: ["operationToken"],
@@ -482,6 +486,8 @@ test("后台展示的北京时间与两个调度器的计划一致，周日不�
     }
     assert.equal(tasks["workbuddy-travel"].schedule, "09:17 派猫 · 15:17 领奖");
     assert.equal(tasks.juejin.schedule, "每天 06:00");
+    assert.equal(tasks.juejin.executor, "worker");
+    assert.match(workflow, /node run\.js juejin/);
     assert.equal(tasks["stock-digest"].schedule, "周一至周五 08:30");
     assert.equal(tasks["stock-digest"].scheduledToday, false);
     assert.equal(tasks["workbuddy-travel"].scheduledToday, true);
@@ -676,6 +682,28 @@ test("有道授权仅对本机超管开放，保存后发送完成事件并记�
     assert.deepEqual(configurations, [{ ownerId: 1, id: "lobsterai", value }]);
     const audit = runRows.find((row) => row.job === "daily-config:lobsterai");
     assert.equal(audit.detail, "admin#1 授权登录");
+  });
+});
+
+test("MiniMax 设备授权支持线上超管，事件流只传确认码、网址和结果", async (t) => {
+  const value = { accessToken: "secret-access", refreshToken: "secret-refresh", userId: "private", expiresAt: Date.now() + 3600000 };
+  const url = "https://account.minimax.cn/device";
+  const authorize = t.mock.method(require("../services/daily/minimaxLogin"), "authorize", async ({ onReady }) => {
+    onReady(url, "AB-CD");
+    return value;
+  });
+  await withRouter(async ({ request, configurations, runRows }) => {
+    const path = "/admin/login/minimax";
+    const headers = { "X-Forwarded-For": "203.0.113.10" };
+    const denied = await request(path, { method: "POST", headers: { ...headers, Authorization: "Bearer admin" } });
+    assert.equal(denied.status, 403);
+    assert.equal(authorize.mock.callCount(), 0);
+    const response = await request(path, { method: "POST", headers });
+    assert.match(response.headers.get("cache-control"), /no-store/);
+    const events = (await response.text()).trim().split("\n\n").map((line) => JSON.parse(line.slice(6)));
+    assert.deepEqual(events, [{ type: "authorize", url, userCode: "AB-CD" }, { type: "saved" }]);
+    assert.deepEqual(configurations, [{ ownerId: 1, id: "minimax", value }]);
+    assert.equal(runRows.find((row) => row.job === "daily-config:minimax").detail, "admin#1 授权登录");
   });
 });
 

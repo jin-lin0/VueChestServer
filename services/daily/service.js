@@ -474,7 +474,7 @@ function createDailyTaskService({
         ? Math.min(durationMs, 3600000)
         : null;
     const success = normalized !== "failed";
-    if (success) {
+    if (COMPLETED_STATUSES.includes(normalized)) {
       await State.update(
         { lastCompletedDate: dayKey(now(), task.timeZone) },
         { where: { id: accountId(owner, task.id) } },
@@ -540,20 +540,28 @@ function createDailyTaskService({
     // 定时入口要跑所有超管已配置的账号；某站点完全没有配置时仍给出一条
     // unconfigured 结果，便于从 cron_runs/响应中看出「没配」而非「漏跑」。
     const slots = [];
-    for (const task of registry) {
-      if (task.executor === "worker" || (collectOnly && !task.collectLater))
-        continue;
-      const rows = await State.findAll({
-        where: { taskId: task.credentialSource || task.id },
-        attributes: ["ownerId", "enabled"],
+    const scheduled = registry.filter(
+      (task) => task.executor !== "worker" && (!collectOnly || task.collectLater),
+    );
+    // 按任务批量读取调度开关，避免 Vercel 单连接每加一个站点多一次往返。
+    const ids = new Set(scheduled.flatMap((task) => [task.id, task.credentialSource || task.id]));
+    const byTask = new Map();
+    if (ids.size) {
+      const states = await State.findAll({
+        where: { taskId: { [Op.in]: [...ids] } },
+        attributes: ["taskId", "ownerId", "enabled"],
         order: [["ownerId", "ASC"]],
       });
+      for (const row of states) {
+        if (!byTask.has(row.taskId)) byTask.set(row.taskId, []);
+        byTask.get(row.taskId).push(row);
+      }
+    }
+    for (const task of scheduled) {
+      const rows = byTask.get(task.credentialSource || task.id) || [];
       if (task.credentialSource && rows.length) {
         // 已配置的老账号无需重复录入。首次运行前沿用主任务的开关。
-        const switches = await State.findAll({
-          where: { taskId: task.id },
-          attributes: ["ownerId", "enabled"],
-        });
+        const switches = byTask.get(task.id) || [];
         const byOwner = new Map(
           switches.map((row) => [row.ownerId, row.enabled]),
         );

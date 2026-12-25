@@ -1,5 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { Op } = require("sequelize");
 const { encryptCredentials } = require("../utils/taskCredentials");
 const { createDailyTaskService, dayKey } = require("../services/daily");
 const juejin = require("../services/daily/juejin");
@@ -66,8 +67,8 @@ function fixture(t, { serverRuns, serverFails } = {}) {
     findByPk: async (id) => rows.find((row) => row.id === id) || null,
     findAll: async ({ where }) =>
       rows
-        .filter((row) => row.taskId === where.taskId)
-        .map((row) => ({ ownerId: row.ownerId, enabled: row.enabled })),
+        .filter((row) => row.taskId === where.taskId || where.taskId[Op.in]?.includes(row.taskId))
+        .map(({ taskId, ownerId, enabled }) => ({ taskId, ownerId, enabled })),
     update: async (values, { where }) => {
       const row = rows.find((item) => item.id === where.id);
       if (!row) return [0];
@@ -99,6 +100,14 @@ test("worker 任务可以读到自己的凭据，服务器任务被拒绝", asyn
     () => f.service.workerCredentials(OWNER, "server-task"),
     (error) => error.code === "DAILY_NOT_WORKER_TASK",
   );
+});
+
+test("浏览器未找到签到入口时只记跳过，不标记当天完成", async (t) => {
+  const f = fixture(t);
+  await f.service.report(OWNER, "juejin", { status: "skipped", summary: "未显示入口" });
+  assert.equal(f.rows.find(row => row.taskId === "juejin").lastCompletedDate, null);
+  assert.match(f.logs[0].detail, /^skipped: /);
+  assert.equal(f.alerts.length, 0);
 });
 
 test("未配置凭据时 worker 拿到明确的 404 语义", async (t) => {

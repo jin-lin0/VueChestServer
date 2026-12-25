@@ -382,8 +382,8 @@ function fixture(run, count = 1) {
     },
     findAll: async ({ where }) =>
       rows
-        .filter((row) => row.taskId === where.taskId)
-        .map((row) => ({ ownerId: row.ownerId, enabled: row.enabled })),
+        .filter((row) => row.taskId === where.taskId || where.taskId[Op.in]?.includes(row.taskId))
+        .map(({ taskId, ownerId, enabled }) => ({ taskId, ownerId, enabled })),
     update: async (values, { where }) => {
       const matched = rows.filter((row) => matches(row, where));
       matched.forEach((row) => Object.assign(row, values));
@@ -407,6 +407,16 @@ function fixture(run, count = 1) {
   };
   return { rows, logs, deps, service: createDailyTaskService(deps) };
 }
+
+test("整轮调度仅批量读取一次账号开关，不加载凭据", async (t) => {
+  key(t);
+  const f = fixture(async () => ({ status: "success", summary: "ok" }), 8);
+  const find = t.mock.method(f.deps.State, "findAll");
+  const { results } = await f.service.runAll();
+  assert.equal(results.length, 8);
+  assert.equal(find.mock.callCount(), 1);
+  assert.deepEqual(find.mock.calls[0].arguments[0].attributes, ["taskId", "ownerId", "enabled"]);
+});
 
 test("同日重复触发与并发实例只允许一次账号任务执行", async (t) => {
   key(t);

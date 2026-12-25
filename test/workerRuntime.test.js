@@ -97,6 +97,19 @@ function tempDir(t) {
   return dir;
 }
 
+test("未启用任何账号时跳过浏览器启动", async () => {
+  const f = fixture({ owners: [] });
+  const result = await runTask({
+    task: f.flow.id,
+    flow: f.flow,
+    client: f.client,
+    launcher: { launch: () => assert.fail("不应启动浏览器") },
+    env: {},
+    log: () => {},
+  });
+  assert.deepEqual(result, { total: 0, failed: 0 });
+});
+
 test("逐个超管执行，互不影响，成功后各自上报", async (t) => {
   const f = fixture({
     owners: [2, 3],

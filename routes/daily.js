@@ -7,6 +7,7 @@ const { authMiddleware } = require("../middleware/auth");
 const { superAdminOnly } = require("../middleware/superAdmin");
 const { TaskError } = require("../utils/taskCredentials");
 const lobsteraiLogin = require("../services/daily/lobsteraiLogin");
+const minimaxLogin = require("../services/daily/minimaxLogin");
 const {
   executionJob,
   configJob,
@@ -59,11 +60,12 @@ router.put("/credentials/:task", cronAuth, async (req, res) => {
   res.json({ success: true, data });
 });
 
-// worker 专用：读取「worker 执行型」任务的凭据（目前只有需要浏览器签名的掘金）。
+// worker 专用：按任务提供本轮使用的浏览器凭据。
 // 服务器自执行的任务永远不经过这个接口，避免一对 Cron 密钥就能拖走所有令牌。
 router.get("/credentials/:task", cronAuth, async (req, res) => {
   const ownerId = req.query.ownerId;
   const data = await service.workerCredentials(ownerId, req.params.task);
+  res.set("Cache-Control", "no-store");
   res.json({ success: true, data });
 });
 
@@ -245,9 +247,11 @@ function canLoginLocally(req) {
     !req.headers["x-forwarded-for"] && !req.headers.forwarded;
 }
 
-// 有道只回调浏览器所在电脑的环回地址。将单次授权绑定到超管的这条连接。
-router.post("/admin/login/lobsterai", authMiddleware, superAdminOnly, async (req, res) => {
-  if (!canLoginLocally(req))
+// 有道回调本机环回地址，MiniMax 使用设备授权。令牌不经过前端。
+router.post(["/admin/login/lobsterai", "/admin/login/minimax"], authMiddleware, superAdminOnly, async (req, res) => {
+  const minimax = /\/minimax\/?$/i.test(req.path);
+  const id = minimax ? "minimax" : "lobsterai";
+  if (!minimax && !canLoginLocally(req))
     throw new TaskError("请在本机运行有道授权登录", "LOBSTERAI_LOCAL_ONLY", 403);
   const controller = new AbortController();
   const { signal } = controller;
@@ -257,20 +261,28 @@ router.post("/admin/login/lobsterai", authMiddleware, superAdminOnly, async (req
     "Cache-Control": "no-store, no-transform",
     "X-Accel-Buffering": "no",
   });
+  res.flushHeaders();
+  const keepAlive = setInterval(() => {
+    if (!signal.aborted) res.write(": keep-alive\n\n");
+  }, 15000);
   const send = (data) => res.write(`data: ${JSON.stringify(data)}\n\n`);
   try {
-    const credentials = await lobsteraiLogin.authorize({
+    const credentials = await (minimax ? minimaxLogin : lobsteraiLogin).authorize({
       signal,
-      onReady: (url) => send({ type: "authorize", url }),
+      onReady: (url, userCode) => {
+        signal.throwIfAborted();
+        send({ type: "authorize", url, userCode });
+      },
     });
     signal.throwIfAborted();
-    await service.configure(req.user.id, "lobsterai", credentials);
-    await audit("lobsterai", req.user, "授权登录");
+    await service.configure(req.user.id, id, credentials);
+    await audit(id, req.user, "授权登录");
     if (!signal.aborted) send({ type: "saved" });
   } catch (error) {
     if (!signal.aborted)
-      send({ type: "error", message: error instanceof TaskError ? error.message : "有道登录失败，请重试" });
+      send({ type: "error", message: error instanceof TaskError ? error.message : "授权登录失败，请重试" });
   } finally {
+    clearInterval(keepAlive);
     res.end();
   }
 });

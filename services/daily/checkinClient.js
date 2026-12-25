@@ -46,10 +46,20 @@ function createClient({ origin, name, signal, fetchImpl = fetch }) {
         method: body === undefined ? "GET" : "POST",
         headers: {
           Accept: "application/json",
-          ...(body !== undefined && { "Content-Type": "application/json" }),
+          ...(body !== undefined && {
+            "Content-Type":
+              body instanceof URLSearchParams
+                ? "application/x-www-form-urlencoded"
+                : "application/json",
+          }),
           ...headers,
         },
-        ...(body !== undefined && { body: JSON.stringify(body) }),
+        ...(body !== undefined && {
+          body:
+            body instanceof URLSearchParams
+              ? body.toString()
+              : JSON.stringify(body),
+        }),
         redirect: "error",
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
@@ -164,6 +174,25 @@ function withSession({ credentials, saveCredentials, request, refresh, name }) {
   };
 }
 
+function panelSession({ credentials, saveCredentials, name, request }) {
+  return withSession({
+    credentials,
+    saveCredentials,
+    name,
+    request,
+    async refresh(token) {
+      const json = await request("/api/v1/auth/refresh", {
+        body: { refresh_token: token },
+      });
+      if (json.code !== 0) throw authError(name);
+      return {
+        accessToken: json.data?.access_token,
+        refreshToken: json.data?.refresh_token,
+      };
+    },
+  });
+}
+
 module.exports = {
   secret,
   amount,
@@ -174,4 +203,5 @@ module.exports = {
   sessionFields,
   validateSession,
   withSession,
+  panelSession,
 };

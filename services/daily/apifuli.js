@@ -1,12 +1,11 @@
 const {
   amount,
-  authError,
   responseError,
   unconfirmed,
   createClient,
   sessionFields,
   validateSession,
-  withSession,
+  panelSession,
 } = require("./checkinClient");
 
 const name = "AI 福利站";
@@ -22,22 +21,7 @@ async function run({
   day = new Date().toLocaleDateString("en-CA", { timeZone }),
 }) {
   const request = createClient({ origin, name, signal, fetchImpl });
-  const send = withSession({
-    credentials,
-    saveCredentials,
-    name,
-    request,
-    async refresh(token) {
-      const json = await request("/api/v1/auth/refresh", {
-        body: { refresh_token: token },
-      });
-      if (json.code !== 0) throw authError(name);
-      return {
-        accessToken: json.data?.access_token,
-        refreshToken: json.data?.refresh_token,
-      };
-    },
-  });
+  const send = panelSession({ credentials, saveCredentials, name, request });
 
   async function read() {
     const { code, data } = await send(

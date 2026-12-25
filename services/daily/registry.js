@@ -2,6 +2,8 @@ const workbuddy = require("./workbuddy");
 const workbuddyTravel = require("./workbuddyTravel");
 const modelscope = require("./modelscope");
 const apifuli = require("./apifuli");
+const xingchi = require("./xingchi");
+const minimax = require("./minimax");
 const lingxi = require("./lingxi");
 const lobsterai = require("./lobsterai");
 const teleagent = require("./teleagent");
@@ -19,6 +21,8 @@ const tasks = [
   workbuddyTravel,
   modelscope,
   apifuli,
+  xingchi,
+  minimax,
   lingxi,
   lobsterai,
   teleagent,

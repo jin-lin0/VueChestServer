@@ -32,8 +32,10 @@ async function runTask({
 }) {
   const only = env.DAILY_OWNER_ID ? Number(env.DAILY_OWNER_ID) : 0;
   const ownerIds = only ? [only] : await client.ownerIds(task);
-  if (!ownerIds.length)
-    throw new Error("没有超管配置该站点的凭据，请先在超管后台填写");
+  if (!ownerIds.length) {
+    log("没有启用的账号，跳过本轮");
+    return { total: 0, failed: 0 };
+  }
 
   const browser = await launcher.launch();
   let failed = 0;
