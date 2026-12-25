@@ -8,6 +8,8 @@ const newApiTasks = require("./newApi");
 const lingxi = require("./lingxi");
 const lobsterai = require("./lobsterai");
 const teleagent = require("./teleagent");
+const neteaseMusic = require("./neteaseMusic");
+const rainyun = require("./rainyun");
 const juejin = require("./juejin");
 const stockDigest = require("./stockDigest");
 
@@ -28,6 +30,8 @@ const tasks = [
   lobsterai,
   teleagent,
   ...newApiTasks,
+  neteaseMusic,
+  rainyun,
   juejin,
 ];
 const globalTasks = [stockDigest];

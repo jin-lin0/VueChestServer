@@ -261,6 +261,8 @@ async function withRouter(run) {
         require("../services/daily/lobsterai"),
         require("../services/daily/teleagent"),
         ...require("../services/daily/newApi"),
+        require("../services/daily/neteaseMusic"),
+        require("../services/daily/rainyun"),
       ],
       globalTasks: [
         {
@@ -422,7 +424,7 @@ test("任务列表只查三批，复用凭据状态，按归属与任务挑选�
     }
     runRows.push({ id: 15, job: "daily:apifuli", ownerId: 2, success: false, detail: "其他账号" });
     const { data } = await (await request("/admin/tasks")).json();
-    assert.equal(data.items.length, 17);
+    assert.equal(data.items.length, 19);
     assert.deepEqual(listReads.map((read) => read.type), ["states", "groups", "runs"]);
     assert.deepEqual(listReads[0].attributes, ["id", "enabled", "lastCompletedDate", "leaseUntil"]);
     assert.equal(new Set(listReads[0].where.id[Op.in]).size, data.items.length);
@@ -485,6 +487,8 @@ test("后台展示的北京时间与两个调度器的计划一致，周日不�
       "wps-lingxi": ["wps_sid"],
       lobsterai: ["accessToken", "refreshToken"],
       teleagent: ["operationToken"],
+      "netease-music": ["cookie"],
+      rainyun: ["apiKey"],
     })) {
       const item = tasks[id];
       assert.equal(item.schedule, "每天 09:17");
