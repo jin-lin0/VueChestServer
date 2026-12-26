@@ -3,6 +3,7 @@ const AppData = require("../models/appData");
 const User = require("../models/user");
 const { authMiddleware } = require("../middleware/auth");
 const { isPositiveIntParam } = require("../utils/queryParams");
+const { REMINDER_KEY, prepareReminderWrite, readReminders } = require("../services/specialDays");
 
 /** 市场应用云端键值存储，所有读写按当前 userId 和 appId 隔离。 */
 const router = express.Router();
@@ -54,6 +55,9 @@ router.get("/:appId/:key", async (req, res) => {
   const row = await AppData.findOne({
     where: { userId: req.user.id, appId, dataKey: key },
   });
+  if (key === REMINDER_KEY) {
+    return res.json({ success: true, data: { value: readReminders(row) } });
+  }
   let value = null;
   if (row) {
     try {
@@ -80,11 +84,12 @@ router.put("/:appId/:key", async (req, res) => {
     return res.status(413).json({ error: "单条数据过大" });
   }
 
+  const isReminder = key === REMINDER_KEY;
   const row = await AppData.sequelize.transaction(async (transaction) => {
     // 锁定确实存在的用户行，使同账号的配额检查和写入跨进程串行生效。
     // 不能先创建再数条数并删除：那会短暂暴露未获准的键，并可能删掉并发请求刚确认的写入。
     const owner = await User.findByPk(req.user.id, {
-      attributes: ["id"],
+      attributes: isReminder ? ["id", "email", "installedApps", "isActive"] : ["id"],
       transaction,
       lock: transaction.LOCK.UPDATE,
     });
@@ -94,6 +99,14 @@ router.put("/:appId/:key", async (req, res) => {
       where: { userId: req.user.id, appId, dataKey: key },
       transaction,
     });
+    // MySQL 的排序规则可能让不同大小写的键命中同一行。
+    if (existing && existing.dataKey !== key && (isReminder || existing.dataKey === REMINDER_KEY))
+      throw Object.assign(new Error("无效的提醒键"), { status: 400 });
+    if (isReminder) {
+      serialized = await prepareReminderWrite({
+        value: req.body?.value, existing, owner, appId, transaction,
+      });
+    }
     if (existing) {
       await existing.update({ value: serialized }, { transaction });
       return existing;

@@ -110,13 +110,17 @@ async function sendResetCodeEmail(to, code) {
  * @param {string|string[]} opts.to 收件人
  * @param {string} opts.subject 标题
  * @param {string} opts.html 正文 HTML
+ * @param {string} [opts.idempotencyKey] 同一投递重试时复用
  * @returns {Promise<{success: boolean, messageId?: string, error?: string}>}
  */
-async function sendHtmlMail({ to, subject, html }) {
+async function sendHtmlMail({ to, subject, html, idempotencyKey }) {
   try {
     const resend = getClient();
     const from = getFromAddress();
-    const { data, error } = await resend.emails.send({ from, to, subject, html });
+    const { data, error } = await resend.emails.send(
+      { from, to, subject, html },
+      idempotencyKey ? { idempotencyKey } : undefined,
+    );
     if (error) {
       console.error("Resend 发送失败:", error);
       return { success: false, error: error.message || "邮件发送失败" };

@@ -115,6 +115,7 @@ const stockDigestRouter = require("./routes/stockDigest");
 app.use("/api/stock-digest", stockDigestRouter);
 
 app.use("/api/daily", require("./routes/daily"));
+app.use("/api/special-days", require("./routes/specialDays"));
 
 // 同步数据库模型（Vercel 环境跳过，避免多实例冷启动同时抢连接阻塞业务请求）
 if (!process.env.VERCEL) {
