@@ -5,6 +5,9 @@ const { sendHtmlMail } = require("../utils/mail");
 const { superAdminRecipients } = require("../utils/notificationRecipients");
 const escapeHtml = require("../utils/escapeHtml");
 const { executionJob } = require("../utils/cronJobs");
+const { createMorningAlerts } = require("./daily/morning");
+
+const morning = createMorningAlerts({ State, Run: CronRun });
 
 /** 执行记录落库失败不能影响主流程（邮件已发出就算交付成功）。 */
 async function record(success, durationMs, detail) {
@@ -44,7 +47,13 @@ async function alertFailure(message, recipients) {
  * 生成一次内容，按超管逐个投递，再统一记录执行结果。
  * 返回结构固定为 { success, result?, error? }，让调用方只负责 HTTP 语义。
  */
-async function runStockDigest() {
+async function runStockDigest({ scheduled = false } = {}) {
+  const outcome = await executeDigest(scheduled);
+  if (scheduled) await morning.stock(outcome);
+  return outcome;
+}
+
+async function executeDigest(scheduled) {
   const startedAt = Date.now();
   // 开关只对「谁还收日报」生效：关掉的超管既不收日报，也不收日报的失败告警。
   let recipients, disabled;
@@ -73,7 +82,7 @@ async function runStockDigest() {
   } catch (error) {
     const duration = Date.now() - startedAt;
     await record(false, duration, error.message);
-    await alertFailure(error.stack || error.message, targets);
+    if (!scheduled) await alertFailure(error.stack || error.message, targets);
     return { success: false, error: error.message };
   }
 
@@ -84,7 +93,7 @@ async function runStockDigest() {
       .map((mail) => `${mail.email}（${mail.error || "未知原因"}）`)
       .join("；")}`;
     await record(false, duration, reason);
-    await alertFailure(reason, targets);
+    if (!scheduled) await alertFailure(reason, targets);
     return { success: false, error: reason, result };
   }
   await record(

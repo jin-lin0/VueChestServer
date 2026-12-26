@@ -8,6 +8,10 @@ const {
   TaskError,
 } = require("../utils/taskCredentials");
 const { createDailyTaskService, dayKey } = require("../services/daily");
+const { notifyTaskFailures } = require("../services/daily/notify");
+const { createMorningAlerts } = require("../services/daily/morning");
+const mail = require("../utils/mail");
+const recipients = require("../utils/notificationRecipients");
 const workbuddy = require("../services/daily/workbuddy");
 
 const token = (sub = "test-user", nonce = "a") =>
@@ -333,6 +337,7 @@ function matches(row, where) {
     if (k === Op.and) return value.every((item) => matches(row, item));
     if (k === Op.or) return value.some((item) => matches(row, item));
     if (value && typeof value === "object" && !(value instanceof Date)) {
+      if (Op.in in value) return value[Op.in].includes(row[k]);
       if (Op.ne in value) return row[k] !== value[Op.ne];
       if (Op.lte in value)
         return row[k] != null && new Date(row[k]) <= value[Op.lte];
@@ -344,6 +349,7 @@ function fixture(run, count = 1) {
   const ownerId = 1;
   const registry = Array.from({ length: count }, (_, i) => ({
     id: String(i),
+    name: `站点 ${i}`,
     timeZone: "Asia/Shanghai",
     run,
     validateCredentials: (v) => v,
@@ -380,10 +386,7 @@ function fixture(run, count = 1) {
       const row = rows.find((r) => r.id === id);
       return row ? { ...row } : null;
     },
-    findAll: async ({ where }) =>
-      rows
-        .filter((row) => row.taskId === where.taskId || where.taskId[Op.in]?.includes(row.taskId))
-        .map(({ taskId, ownerId, enabled }) => ({ taskId, ownerId, enabled })),
+    findAll: async ({ where }) => rows.filter((row) => matches(row, where)),
     update: async (values, { where }) => {
       const matched = rows.filter((row) => matches(row, where));
       matched.forEach((row) => Object.assign(row, values));
@@ -398,6 +401,7 @@ function fixture(run, count = 1) {
   const deps = {
     State,
     Run: {
+      findAll: async ({ where }) => logs.filter((row) => matches(row, where)),
       create: async (v) => {
         logs.push(v);
       },
@@ -407,6 +411,170 @@ function fixture(run, count = 1) {
   };
   return { rows, logs, deps, service: createDailyTaskService(deps) };
 }
+
+function morningFixture(t, date = "2026-12-25") {
+  key(t);
+  const f = fixture(undefined, 0);
+  const site = {
+    ...workbuddy,
+    run: async () => {
+      throw new TaskError("签到超时");
+    },
+  };
+  f.deps.registry.push(site, require("../services/daily/juejin"));
+  f.rows.push({
+    id: "1:workbuddy-cn",
+    ownerId: 1,
+    taskId: site.id,
+    credentials: encryptCredentials(credentials, "1:workbuddy-cn", site.id),
+    lastCompletedDate: null,
+    leaseToken: null,
+    leaseUntil: null,
+  });
+  f.rows.push({ id: "1:juejin", ownerId: 1, taskId: "juejin", enabled: true });
+  const alerts = [];
+  const deps = {
+    ...f.deps,
+    now: () => Date.parse(date + "T00:30:00Z"),
+    recipients: async () => [{ ownerId: 1 }],
+    notify: async (alert) => {
+      alerts.push(alert);
+      return true;
+    },
+  };
+  const morning = createMorningAlerts(deps);
+  const service = createDailyTaskService({ ...deps, morning });
+  return { ...f, deps, morning, service, alerts, site };
+}
+
+test("工作日三个定时入口合并失败，独立实例并发完成、重复上报和兜底均不重发", async (t) => {
+  const { deps, morning, service, alerts } = morningFixture(t);
+  const report = () =>
+    service.report(1, "juejin", {
+      scheduled: true,
+      status: "failed",
+      summary: "登录失效",
+    });
+  await report();
+  await service.report(1, "juejin", { scheduled: true, status: "skipped" });
+  assert.equal(alerts.length, 0);
+  await Promise.all([
+    service.runAll({ scheduled: true }),
+    createMorningAlerts(deps).stock({ success: false, error: "private error" }),
+  ]);
+  assert.deepEqual(alerts, [
+    {
+      ownerId: 1,
+      failures: [
+        { id: "workbuddy-cn", name: workbuddy.name, summary: "签到超时" },
+        { id: "juejin", name: "掘金", summary: "登录失效" },
+        { id: "stock-digest", name: "策略选股日报", summary: "策略日报生成失败，请查看执行日志" },
+      ],
+    },
+  ]);
+  await report();
+  await morning.flush();
+  assert.equal(alerts.length, 1);
+});
+
+test("周末只等启用的来源，下午领奖和手动补跑独立通知", async (t) => {
+  const { service, site, alerts } = morningFixture(t, "2026-12-26");
+  site.collectLater = true;
+  await service.runAll({ scheduled: true });
+  assert.equal(alerts.length, 0);
+  await service.report(1, "juejin", { scheduled: true, status: "success" });
+  assert.equal(alerts.length, 1);
+  await service.runAll({ collectOnly: true });
+  await service.catchUp(1, [{ id: site.id }]);
+  assert.equal(alerts.length, 3);
+  assert.ok(alerts.every((a) => a.failures.length === 1 && a.failures[0].id === site.id));
+});
+
+test("暂停掘金和日报不等待、不报警，全部正常时不发邮件", async (t) => {
+  const { service, site, rows, alerts } = morningFixture(t);
+  rows.find((row) => row.taskId === "juejin").enabled = false;
+  rows.push({ ownerId: 1, taskId: "stock-digest", enabled: false });
+  site.run = async () => ({ status: "success", summary: "签到成功" });
+  await service.runAll({ scheduled: true });
+  await service.flushMorning();
+  assert.equal(alerts.length, 0);
+});
+
+test("定时掘金缺失时兜底合并提示，手动上报不充当定时结果，迟到的失败不重发", async (t) => {
+  const { morning, service, alerts } = morningFixture(t);
+  await service.runAll({ scheduled: true });
+  await morning.stock({ success: true });
+  await service.report(1, "juejin", { status: "success" });
+  assert.equal(alerts.length, 0);
+  await service.flushMorning();
+  await service.report(1, "juejin", { scheduled: true, status: "failed" });
+  assert.equal(alerts.length, 1);
+  assert.deepEqual(
+    alerts[0].failures.map((f) => f.summary),
+    ["签到超时", "未收到本轮执行结果"],
+  );
+});
+
+test("只通知日报投递失败的归属人，邮件服务返回失败可在兜底时重试", async (t) => {
+  const { deps, rows, alerts } = morningFixture(t);
+  rows.splice(0);
+  const morning = createMorningAlerts({
+    ...deps,
+    recipients: async () => [{ ownerId: 1 }, { ownerId: 2 }],
+    notify: async (payload) => {
+      alerts.push(payload);
+      return alerts.length > 1;
+    },
+  });
+  await morning.stock({
+    success: false,
+    result: {
+      mails: [
+        { ownerId: 1, success: true },
+        { ownerId: 2, success: false },
+      ],
+    },
+  });
+  assert.deepEqual(
+    alerts.map((a) => a.ownerId),
+    [2],
+  );
+  await morning.flush();
+  await morning.flush();
+  assert.deepEqual(
+    alerts.map((a) => a.ownerId),
+    [2, 2],
+  );
+});
+
+test("失败邮件只查询当前归属人，列出所有失败项并转义摘要", async (t) => {
+  const recipient = t.mock.method(recipients, "ownerRecipient", async () => ({
+    email: "owner@example.test",
+  }));
+  const send = t.mock.method(mail, "sendHtmlMail", async () => ({ success: true }));
+  await notifyTaskFailures({ ownerId: 7, failures: [] });
+  assert.equal(recipient.mock.callCount(), 0);
+  await notifyTaskFailures({
+    ownerId: 7,
+    failures: [
+      { id: "first", name: "站点 A", summary: "超时 <retry>" },
+      { id: "second", name: "站点 B & C", summary: "登录过期" },
+    ],
+  });
+  assert.equal(recipient.mock.callCount(), 1);
+  assert.deepEqual(recipient.mock.calls[0].arguments, [7]);
+  assert.equal(send.mock.callCount(), 1);
+  const [{ to, subject, html }] = send.mock.calls[0].arguments;
+  assert.equal(to, "owner@example.test");
+  assert.match(subject, /2 项失败/);
+  assert.match(html, /站点 A.*超时 &lt;retry&gt;.*站点 B &amp; C.*登录过期/s);
+  assert.doesNotMatch(html, /<retry>/);
+  await notifyTaskFailures({
+    ownerId: 7,
+    failures: [{ id: "juejin", name: "掘金", missing: true, summary: "未收到本轮执行结果" }],
+  });
+  assert.match(send.mock.calls[1].arguments[0].subject, /掘金 未上报/);
+});
 
 test("新令牌验证失败不覆盖已有凭据，也不保存新账号", async (t) => {
   key(t);
@@ -484,6 +652,123 @@ test("失败账号不影响其他任务，错误摘要不包含凭据，失败�
   assert.ok(!JSON.stringify(f.logs).includes(credentials.refreshToken));
   assert.equal((await f.service.runAll()).success, true);
   assert.equal(count, 3);
+});
+
+test("定时任务结束后只发一封，包含执行失败和调度异常，下一轮不重复通知", async (t) => {
+  key(t);
+  const f = fixture(async () => ({ status: "success", summary: "完成" }), 6);
+  const { registry, State } = f.deps;
+  const alerts = [];
+  const service = createDailyTaskService({
+    ...f.deps,
+    notify: async (payload) => alerts.push({ ...payload, logs: f.logs.length }),
+  });
+  registry[0].run = async () => {
+    throw new TaskError("站点超时");
+  };
+  registry[1].run = async () => ({ status: "manual", summary: "待验证" });
+  registry[2].run = async () => ({ status: "pending", summary: "在途" });
+  registry[3].run = async () => ({ status: "inactive", summary: "未开放" });
+  const find = State.findByPk;
+  State.findByPk = async (id) => {
+    if (id === "1:4") throw new Error("private error");
+    return find(id);
+  };
+  t.mock.method(console, "error", () => {});
+  const result = await service.runAll();
+  assert.equal(result.success, false);
+  assert.deepEqual(
+    result.results.map((r) => r.status),
+    ["failed", "manual", "pending", "inactive", "failed", "success"],
+  );
+  assert.deepEqual(alerts, [
+    {
+      ownerId: 1,
+      logs: 5,
+      failures: [
+        { id: "0", name: "站点 0", summary: "站点超时" },
+        { id: "4", name: "站点 4", summary: "任务执行失败，请检查数据库或上游服务后重试" },
+      ],
+    },
+  ]);
+  registry[0].run = registry[5].run;
+  State.findByPk = find;
+  assert.equal((await service.runAll()).success, true);
+  assert.equal(alerts.length, 1);
+});
+
+test("同轮失败按超管隔离，一人邮件异常不影响其他人和任务结果", async (t) => {
+  key(t);
+  const f = fixture(async ({ credentials }) => {
+    throw new TaskError(credentials.reason || "归属人一");
+  }, 2);
+  await f.service.configure(2, "0", { reason: "归属人二" });
+  const alerts = [];
+  const service = createDailyTaskService({
+    ...f.deps,
+    notify: async (payload) => {
+      alerts.push(payload);
+      if (payload.ownerId === 1) throw new Error("邮件服务异常");
+    },
+  });
+  t.mock.method(console, "error", () => {});
+  const result = await service.runAll();
+  assert.equal(result.success, false);
+  assert.deepEqual(
+    result.results.map((r) => r.summary),
+    ["归属人一", "归属人二", "归属人一"],
+  );
+  assert.equal(f.logs.length, 3);
+  assert.deepEqual(
+    alerts.map(({ ownerId, failures }) => [ownerId, failures.map((f) => f.summary)]),
+    [
+      [1, ["归属人一", "归属人一"]],
+      [2, ["归属人二"]],
+    ],
+  );
+});
+
+test("批量补跑串行执行，保留仅领奖和当日去重，部分失败也只汇总一次", async (t) => {
+  key(t);
+  const events = [];
+  const f = fixture(async () => ({ status: "success", summary: "已完成" }), 4);
+  const { registry } = f.deps;
+  registry[0].collectLater = true;
+  registry[0].run = async ({ collectOnly }) => {
+    events.push(collectOnly ? "领奖" : "派出");
+    throw new TaskError("领取失败");
+  };
+  registry[1].run = async () => {
+    events.push("签到");
+    throw new TaskError("签到失败");
+  };
+  f.rows[2].lastCompletedDate = dayKey(Date.now(), "Asia/Shanghai");
+  const service = createDailyTaskService({
+    ...f.deps,
+    notify: async ({ failures }) => events.push(failures.map((f) => f.summary)),
+  });
+  for (const items of [
+    null,
+    [],
+    [{ id: "0" }, { id: "0" }],
+    [{ id: "1", collectOnly: true }],
+    [{ id: "0" }, { id: "stock-digest" }],
+  ])
+    await assert.rejects(() => service.catchUp(1, items), { status: 400 });
+  assert.equal(f.logs.length, 0);
+  const result = await service.catchUp(1, [
+    { id: "1" },
+    { id: "0", collectOnly: true },
+    { id: "2", force: true },
+    { id: "3" },
+  ]);
+  assert.equal(result.success, false);
+  assert.deepEqual(
+    result.results.map((r) => r.status),
+    ["failed", "failed", "skipped", "success"],
+  );
+  assert.deepEqual(events, ["签到", "领奖", ["签到失败", "领取失败"]]);
+  assert.equal(f.logs.length, 3);
 });
 
 test("租约覆盖整段单任务超时，执行未结束前不会被并发实例抢占", async (t) => {

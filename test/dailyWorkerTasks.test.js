@@ -160,7 +160,7 @@ test("服务器任务没有 worker 账号列表", async (t) => {
   );
 });
 
-test("成功上报写入执行日志并标记当日完成，失败只记日志", async (t) => {
+test("成功上报标记当日完成，手动上报失败时记日志并通知", async (t) => {
   const f = fixture(t);
   const today = dayKey(Date.now(), "Asia/Shanghai");
 
@@ -189,7 +189,9 @@ test("成功上报写入执行日志并标记当日完成，失败只记日志",
   assert.match(f.logs[1].detail, /Cookie 已失效/);
   assert.equal(f.alerts.length, 1);
   assert.equal(f.alerts[0].ownerId, OWNER);
-  assert.match(f.alerts[0].summary, /Cookie 已失效/);
+  assert.deepEqual(f.alerts[0].failures, [
+    { id: "juejin", name: juejin.name, summary: "Cookie 已失效" },
+  ]);
 });
 
 test("服务器任务失败时只告警一次，成功不告警", async (t) => {
@@ -201,9 +203,10 @@ test("服务器任务失败时只告警一次，成功不告警", async (t) => {
   const result = await bad.service.runOne(OWNER, "server-task");
   assert.equal(result.success, false);
   assert.equal(bad.alerts.length, 1);
-  assert.equal(bad.alerts[0].task.id, "server-task");
+  assert.equal(bad.alerts[0].failures.length, 1);
+  assert.equal(bad.alerts[0].failures[0].id, "server-task");
   // 对外只发安全摘要，不把上游原始错误（可能含地址/令牌）写进邮件
-  assert.match(bad.alerts[0].summary, /任务执行失败/);
+  assert.match(bad.alerts[0].failures[0].summary, /任务执行失败/);
 });
 
 test("非法状态或给服务器任务上报都会被拒绝", async (t) => {
@@ -235,6 +238,11 @@ test("管理员不能直接运行 worker 任务", async (t) => {
     () => f.service.runOne(OWNER, "juejin"),
     (error) => error.code === "DAILY_REQUIRES_WORKER",
   );
+  await assert.rejects(
+    () => f.service.catchUp(OWNER, [{ id: "server-task" }, { id: "juejin" }]),
+    { code: "DAILY_REQUIRES_WORKER" },
+  );
+  assert.equal(f.logs.length, 0);
 });
 
 test("暂停后定时轮次和 worker 账号列表都跳过，手动执行仍然放行", async (t) => {

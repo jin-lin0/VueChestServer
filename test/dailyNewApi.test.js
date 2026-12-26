@@ -43,8 +43,6 @@ function fixture(...responses) {
 const sites = [
   ["zfb", "ai.zfb.la", "/profile"],
   ["token-shop", "www.zdncp.com", "/security"],
-  ["xi", "api.203236.xyz", "/security"],
-  ["krisphyn", "api.krisphyn.cc", "/security"],
   ["rplay", "rplay.cc", "/security"],
   ["bytejump", "ai.ajaxws.xyz", "/security"],
 ];

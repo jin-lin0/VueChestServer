@@ -225,6 +225,10 @@ async function withRouter(run) {
       toggled.push({ ownerId, id, enabled });
       return { task: id, ownerId, enabled };
     },
+    catchUp: async (ownerId, tasks) => {
+      executed.push({ ownerId, tasks });
+      return { success: false, results: [{ task: tasks[0].id, status: "failed" }] };
+    },
     runOne: async (ownerId, id, options) => {
       executed.push({ ownerId, id, options });
       return {
@@ -424,7 +428,7 @@ test("任务列表只查三批，复用凭据状态，按归属与任务挑选�
     }
     runRows.push({ id: 15, job: "daily:apifuli", ownerId: 2, success: false, detail: "其他账号" });
     const { data } = await (await request("/admin/tasks")).json();
-    assert.equal(data.items.length, 19);
+    assert.equal(data.items.length, 17);
     assert.deepEqual(listReads.map((read) => read.type), ["states", "groups", "runs"]);
     assert.deepEqual(listReads[0].attributes, ["id", "enabled", "lastCompletedDate", "leaseUntil"]);
     assert.equal(new Set(listReads[0].where.id[Op.in]).size, data.items.length);
@@ -456,8 +460,9 @@ test("后台展示的北京时间与两个调度器的计划一致，周日不�
     const tasks = Object.fromEntries(data.items.map((row) => [row.id, row]));
     const crons = require("../vercel.json").crons;
     const schedule = (path) => crons.find((row) => row.path === path).schedule;
-    assert.equal(schedule("/api/daily/run"), "17 1 * * *");
-    assert.equal(schedule("/api/daily/collect"), "17 7 * * *");
+    assert.equal(schedule("/api/daily/run"), "30 0 * * *");
+    assert.equal(schedule("/api/daily/morning-alerts"), "0 2 * * *");
+    assert.equal(schedule("/api/daily/collect"), "0 7 * * *");
     assert.equal(schedule("/api/stock-digest/run"), "30 0 * * 1-5");
     const workflow = require("node:fs").readFileSync(
       require("node:path").join(
@@ -466,15 +471,17 @@ test("后台展示的北京时间与两个调度器的计划一致，周日不�
       ),
       "utf8",
     );
-    assert.match(workflow, /cron: "0 22 \* \* \*"/);
-    assert.equal(tasks["workbuddy-cn"].schedule, "每天 09:17");
-    assert.equal(tasks.modelscope.schedule, "每天 09:17");
+    assert.match(workflow, /cron: "30 0 \* \* \*"/);
+    assert.equal(tasks["workbuddy-cn"].schedule, "每天 08:30");
+    assert.equal(tasks.modelscope.schedule, "每天 08:30");
     const sites = Object.values(tasks).filter(item => item.id.startsWith("newapi-"));
-    assert.equal(sites.length, 6);
+    assert.deepEqual(sites.map((site) => site.id), [
+      "newapi-zfb", "newapi-token-shop", "newapi-rplay", "newapi-bytejump",
+    ]);
     assert.deepEqual(sites.filter(item => item.site.manualCheckin).map(item => item.id), ["newapi-bytejump"]);
     for (const item of sites) {
       assert.equal(item.executor, "server");
-      assert.equal(item.schedule, "每天 09:17");
+      assert.equal(item.schedule, "每天 08:30");
       assert.equal(item.configured, false);
       assert.match(item.site.href, /^https:\/\/[^/]+\/wallet$/);
       assert.equal(new URL(item.site.href).origin, new URL(item.site.credentialHref).origin);
@@ -491,7 +498,7 @@ test("后台展示的北京时间与两个调度器的计划一致，周日不�
       rainyun: ["apiKey"],
     })) {
       const item = tasks[id];
-      assert.equal(item.schedule, "每天 09:17");
+      assert.equal(item.schedule, "每天 08:30");
       assert.equal(item.executor, "server");
       assert.equal(item.configured, false);
       assert.deepEqual(item.credentialFields.map((field) => field.key), keys);
@@ -500,8 +507,8 @@ test("后台展示的北京时间与两个调度器的计划一致，周日不�
         assert.equal(field.required, field.key !== "refreshToken");
       }
     }
-    assert.equal(tasks["workbuddy-travel"].schedule, "09:17 派猫 · 15:17 领奖");
-    assert.equal(tasks.juejin.schedule, "每天 06:00");
+    assert.equal(tasks["workbuddy-travel"].schedule, "08:30 派猫 · 15:00 领奖");
+    assert.equal(tasks.juejin.schedule, "每天 08:30");
     assert.equal(tasks.juejin.executor, "worker");
     assert.match(workflow, /node run\.js juejin/);
     assert.equal(tasks["stock-digest"].schedule, "周一至周五 08:30");
@@ -783,6 +790,25 @@ test("超管清除凭据并写入审计", async () => {
     const audit = runRows.find((row) => row.detail === "admin#1 清除凭据");
     assert.ok(audit);
     assert.equal(audit.job, "daily-config:workbuddy-cn");
+  });
+});
+
+test("后台批量补跑只使用当前超管身份，整批交给服务处理", async () => {
+  await withRouter(async ({ request, executed }) => {
+    const tasks = [{ id: "workbuddy-cn" }, { id: "workbuddy-travel", collectOnly: true }];
+    const submit = (Authorization) => request("/admin/tasks/catch-up", {
+      method: "POST",
+      headers: { Authorization, "Content-Type": "application/json" },
+      body: JSON.stringify({ ownerId: 2, tasks }),
+    });
+    assert.equal((await submit("")).status, 401);
+    assert.equal((await submit("Bearer admin")).status, 403);
+    const response = await submit("Bearer super");
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.success, true);
+    assert.equal(body.data.success, false);
+    assert.deepEqual(executed, [{ ownerId: 1, tasks }]);
   });
 });
 

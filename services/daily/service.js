@@ -6,7 +6,9 @@ const {
 } = require("../../utils/taskCredentials");
 const { executionJob } = require("../../utils/cronJobs");
 const { positiveInt } = require("../westock/limiter");
-const { notifyTaskFailure } = require("./notify");
+const { notifyTaskFailures } = require("./notify");
+const { dayKey } = require("./schedule");
+const { createMorningAlerts } = require("./morning");
 const {
   leaseDuration,
   claimLease,
@@ -25,15 +27,6 @@ const WORKER_STATUSES = new Set(["success", "already_done", "skipped", "failed"]
 // pending 等待领奖，manual 等待用户到站点完成验证，都不写当日完成时间。
 const SERVER_STATUSES = ["success", "already_done", "inactive", "pending", "manual"];
 const COMPLETED_STATUSES = ["success", "already_done"];
-
-function dayKey(now, timeZone) {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date(now));
-}
 
 function accountId(ownerId, taskId) {
   return `${ownerId}:${taskId}`;
@@ -94,7 +87,8 @@ function createDailyTaskService({
   now = Date.now,
   budgetMs = positiveInt(process.env.DAILY_BUDGET_MS, DEFAULT_BUDGET_MS),
   taskMs = positiveInt(process.env.DAILY_TASK_TIMEOUT_MS, DEFAULT_TASK_MS),
-  notify = notifyTaskFailure,
+  notify = notifyTaskFailures,
+  morning = createMorningAlerts({ State, Run, notify, now }),
 }) {
   async function ensureSharedState(task, ownerId, enabled) {
     await State.findOrCreate({
@@ -271,8 +265,6 @@ function createDailyTaskService({
     } catch {
       recorded = false;
     }
-    if (result.status === "failed")
-      await notify({ ownerId: owner, task, summary: result.summary });
     return { task: task.id, ownerId: owner, ...result, recorded };
   }
 
@@ -450,7 +442,7 @@ function createDailyTaskService({
    * 外部 worker 的结果上报：只落 cron_runs，成功时标记当日已完成，
    * 避免超管后台把它显示成"待执行"。
    */
-  async function report(ownerId, taskId, { status, summary, durationMs } = {}) {
+  async function report(ownerId, taskId, { status, summary, durationMs, scheduled = false } = {}) {
     const task = findTask(taskId);
     if (task.executor !== "worker")
       throw new TaskError(
@@ -487,21 +479,42 @@ function createDailyTaskService({
       durationMs: duration ?? 0,
       detail: `${normalized}: ${text || "无摘要"}`,
     });
-    if (!success)
-      await notify({ ownerId: owner, task, summary: text || normalized });
+    const failures = success ? [] : [{ id: task.id, name: task.name, summary: text || normalized }];
+    if (scheduled && task.id === "juejin") await morning.juejin(owner, failures);
+    else if (!success) await sendAlert(owner, failures);
     return { task: task.id, ownerId: owner, status: normalized, recorded: true };
   }
 
-  /**
-   * 超管后台的「立即执行」：只跑一个任务，返回与 runAll 同形结果。
-   * force=true 时忽略当日幂等，用于换号或联调后的主动复核。
-   */
-  async function runOne(
-    ownerId,
-    taskId,
-    { force = false, collectOnly = false } = {},
-  ) {
-    const owner = requireOwnerId(ownerId);
+  // 在轮次结束后按结果顺序汇总。只使用本次调用的结果，避免并发轮次串信。
+  async function finishRound(results, scheduled = false) {
+    const byOwner = new Map();
+    for (const { ownerId, task, status, summary } of results) {
+      if (status !== "failed") continue;
+      if (!byOwner.has(ownerId)) byOwner.set(ownerId, []);
+      byOwner.get(ownerId).push({ id: task, name: findTask(task).name, summary });
+    }
+    if (scheduled) await morning.server(byOwner);
+    else {
+      for (const [ownerId, failures] of byOwner) await sendAlert(ownerId, failures);
+    }
+    return {
+      success: results.every(
+        (r) =>
+          !["failed", "deferred"].includes(r.status) && r.recorded !== false,
+      ),
+      results,
+    };
+  }
+
+  async function sendAlert(ownerId, failures) {
+    try {
+      await notify({ ownerId, failures });
+    } catch (error) {
+      console.error("[daily] 失败告警发送失败:", error.message);
+    }
+  }
+
+  function serverTask(taskId) {
     const task = findTask(taskId);
     if (task.executor === "worker")
       throw new TaskError(
@@ -509,32 +522,71 @@ function createDailyTaskService({
         "DAILY_REQUIRES_WORKER",
         400,
       );
-    const deadline = now() + budgetMs;
-    let result;
-    try {
-      result = await execute(task, owner, deadline, {
-        force: force === true,
-        collectOnly: task.collectLater === true && collectOnly === true,
-      });
-    } catch (error) {
-      result = {
+    return task;
+  }
+
+  async function runSlot({ task, ownerId }, deadline, options) {
+    if (ownerId === null)
+      return {
         task: task.id,
-        ownerId: owner,
+        status: "unconfigured",
+        summary: "未录入凭据，跳过",
+      };
+    if (deadline - now() < 5000)
+      return {
+        task: task.id,
+        ownerId,
+        status: "deferred",
+        summary: "本轮时间预算不足，请手动补跑",
+      };
+    try {
+      return await execute(task, ownerId, deadline, options);
+    } catch (error) {
+      return {
+        task: task.id,
+        ownerId,
         status: "failed",
         summary: safeSummary(error),
         recorded: false,
       };
-      await notify({ ownerId: owner, task, summary: result.summary });
     }
-    return {
-      success:
-        !["failed", "deferred"].includes(result.status) &&
-        result.recorded !== false,
-      results: [result],
-    };
   }
 
-  async function runAll({ collectOnly = false } = {}) {
+  // 只有单项「立即执行」允许显式忽略当日幂等，租约始终生效。
+  async function runOne(ownerId, taskId, { force = false, collectOnly = false } = {}) {
+    const owner = requireOwnerId(ownerId);
+    const task = serverTask(taskId);
+    const result = await runSlot({ task, ownerId: owner }, now() + budgetMs, {
+      force: force === true,
+      collectOnly: task.collectLater === true && collectOnly === true,
+    });
+    return finishRound([result]);
+  }
+
+  async function catchUp(ownerId, items) {
+    const owner = requireOwnerId(ownerId);
+    if (!Array.isArray(items) || !items.length || items.length > registry.length)
+      throw new TaskError("补跑任务列表无效", "INVALID_DAILY_BATCH", 400);
+    // 全部校验通过后再执行，避免部分执行后才发现列表有误。
+    const seen = new Set();
+    const slots = items.map((item) => {
+      const task = serverTask(item?.id);
+      if (seen.has(task.id) ||
+          (item.collectOnly !== undefined && typeof item.collectOnly !== "boolean") ||
+          (item.collectOnly && !task.collectLater))
+        throw new TaskError("补跑任务参数无效", "INVALID_DAILY_BATCH", 400);
+      seen.add(task.id);
+      return { task, ownerId: owner, collectOnly: item.collectOnly === true };
+    });
+    const deadline = now() + budgetMs;
+    const results = [];
+    // 沿用后台确认的执行顺序，共用凭据的任务可读取上一项轮换后的令牌。
+    for (const slot of slots)
+      results.push(await runSlot(slot, deadline, { collectOnly: slot.collectOnly }));
+    return finishRound(results);
+  }
+
+  async function runAll({ collectOnly = false, scheduled: morningRun = false } = {}) {
     const deadline = now() + budgetMs;
     // 定时入口要跑所有超管已配置的账号；某站点完全没有配置时仍给出一条
     // unconfigured 结果，便于从 cron_runs/响应中看出「没配」而非「漏跑」。
@@ -588,59 +640,19 @@ function createDailyTaskService({
     // 单任务超时预算；预算不足时后续账号以 deferred 结束、等手动补跑。
     async function worker() {
       for (const group of queue) {
-        for (const i of group) await runSlot(i);
-      }
-    }
-    async function runSlot(i) {
-      const slot = slots[i];
-      if (slot.ownerId === null) {
-        results[i] = {
-          task: slot.task.id,
-          status: "unconfigured",
-          summary: "未录入凭据，跳过",
-        };
-        return;
-      }
-      if (deadline - now() < 5000) {
-        results[i] = {
-          task: slot.task.id,
-          ownerId: slot.ownerId,
-          status: "deferred",
-          summary: "本轮时间预算不足，请手动补跑",
-        };
-        return;
-      }
-      try {
-        results[i] = await execute(slot.task, slot.ownerId, deadline, {
-          collectOnly,
-        });
-      } catch (error) {
-        results[i] = {
-          task: slot.task.id,
-          ownerId: slot.ownerId,
-          status: "failed",
-          summary: safeSummary(error),
-        };
-        await notify({
-          ownerId: slot.ownerId,
-          task: slot.task,
-          summary: results[i].summary,
-        });
+        for (const i of group)
+          results[i] = await runSlot(slots[i], deadline, { collectOnly });
       }
     }
     await Promise.all([worker(), worker()]);
-    return {
-      success: results.every(
-        (r) =>
-          !["failed", "deferred"].includes(r.status) && r.recorded !== false,
-      ),
-      results,
-    };
+    return finishRound(results, morningRun && !collectOnly);
   }
 
   return {
     runAll,
+    flushMorning: morning.flush,
     runOne,
+    catchUp,
     configure,
     clear,
     setEnabled,

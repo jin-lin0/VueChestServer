@@ -19,6 +19,7 @@ test("worker 客户端带 Bearer 密钥，按站点取账号与凭据并上报",
   const client = createClient({
     server: "https://example.test/",
     secret: "cron-secret",
+    scheduled: true,
     fetchImpl: async (url, options) => {
       calls.push({ url, options });
       if (url.endsWith("/owners")) return jsonResponse({ success: true, data: { ownerIds: [2, 3] } });
@@ -39,6 +40,7 @@ test("worker 客户端带 Bearer 密钥，按站点取账号与凭据并上报",
     status: "success",
     summary: "ok",
     durationMs: 10,
+    scheduled: true,
     ownerId: 3,
     task: "juejin",
   });

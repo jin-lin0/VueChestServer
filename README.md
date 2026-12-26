@@ -177,7 +177,7 @@ curl -X POST https://<domain>/api/stock-digest/run -H "Authorization: Bearer $CR
 **收件人**：策略日报与失败告警都发往「启用且已填邮箱的超级管理员」，
 每个超管收到自己那一封，不再依赖环境变量配置收件人。
 
-**可观测性**：每次执行（含邮件失败）写入 `cron_runs`，失败时向所有超管发告警邮件。
+每次执行（含邮件失败）写入 `cron_runs`。定时日报失败时，错误并入早间告警，正常的日报正文仍单独投递。
 登录用户可读 `GET /api/stock-digest/history?days=30`（战绩数据），
 执行记录统一走 `GET /api/daily/admin/logs?task=stock-digest`。
 
@@ -205,12 +205,13 @@ curl -X POST https://<domain>/api/stock-digest/run -H "Authorization: Bearer $CR
 
 | 接口 | 用途 |
 | --- | --- |
-| `GET /api/daily/run` | 每日北京时间 09:17 运行服务端任务 |
-| `GET /api/daily/collect` | 每日北京时间 15:17 检查并领取已到站的旅行奖励 |
+| `GET /api/daily/run` | 每日北京时间 08:30 运行服务端任务 |
+| `GET /api/daily/morning-alerts` | 每日北京时间 10:00 检查早间漏报，重试未投递的告警 |
+| `GET /api/daily/collect` | 每日北京时间 15:00 检查并领取已到站的旅行奖励 |
 | `POST /api/daily/run` | 手动补跑 |
 | `PUT /api/daily/credentials/:task` | 机器写入凭据，只写不读；body 需带 `ownerId` |
 | `GET /api/daily/credentials/:task` | 仅 worker 执行型任务可读，供外部 worker 取凭据 |
-| `POST /api/daily/report` | 外部 worker 上报执行结果 |
+| `POST /api/daily/report` | 外部 worker 上报执行结果，定时掘金任务带 `scheduled: true` |
 
 部署前确保 `daily_task_states` 和 `cron_runs` 已存在；表结构由模型定义，`pnpm schema:check` 可检查结构差异。Vercel 运行时不会自动建表。全新环境直接启动一次服务即可建表；本项目不保留旧结构兼容，旧库升级直接删除 `daily_task_states` 重建并重新录入凭据。
 
@@ -252,7 +253,7 @@ macOS 也可双击 `scripts/site-login/LobsterAI.command`。有道仅接受本�
 
 参数分两层：通用入口只认 `--owner <超管ID>`（默认取唯一启用的 super_admin，多个时必须显式指定）和 `--dry-run`；`--phone` / `--code` / `--no-verify` 是 `workbuddy-cn` 自己的站点参数——各站点登录方式不同（短信、Cookie、账密……），所以由站点脚本解析。`pnpm run login --help` 看站点清单，`pnpm run login workbuddy-cn --help` 看该站点参数。新增站点时在 `scripts/site-login/` 下加一份登录脚本、注册进 `index.js` 的 `providers`，交互列表会自动带出该站点。
 
-计划每天 UTC 01:17（北京时间 09:17）运行，Hobby 可能延迟。最多并发两个账号任务，总预算默认 240 秒、单任务 60 秒，可用 `DAILY_BUDGET_MS` 和 `DAILY_TASK_TIMEOUT_MS` 调整；两者都要小于部署后的函数时长。多超管各自配置后，预算要覆盖全部「超管 × 站点」账号，站点或超管增加时需同步评估。数据库租约协调跨实例并发，同一归属账号在业务日期完成后跳过，失败可补跑。
+计划每天 UTC 00:30（北京时间 08:30）运行，Hobby 可能延迟。最多并发两个账号任务，总预算默认 240 秒、单任务 60 秒，可用 `DAILY_BUDGET_MS` 和 `DAILY_TASK_TIMEOUT_MS` 调整；两者都要小于部署后的函数时长。多超管各自配置后，预算要覆盖全部「超管 × 站点」账号，站点或超管增加时需同步评估。数据库租约协调跨实例并发，同一归属账号在业务日期完成后跳过，失败可补跑。
 
 结果在 `results` 中，并带 `ownerId` 区分归属：`success` / `already_done` 表示上游确认已签；`unconfigured` 表示未录入；`inactive` 表示活动未开放；`failed` / `deferred` 表示失败或预算不足。部分失败时返回 502，其他任务继续执行；Vercel 不会自动重试失败的 Cron。脱敏执行摘要存入 `cron_runs`。
 
@@ -264,7 +265,7 @@ macOS 也可双击 `scripts/site-login/LobsterAI.command`。有道仅接受本�
 
 ### AI 福利站、WPS 灵犀、有道龙虾与天翼 AI（服务器执行）
 
-在超管后台 `/admin/daily` 分别配置账号，仅填写对应字段的值。首次保存后可点「立即执行」核验。四项任务共用北京时间 09:17 的执行计划，提交后会重新读取当日状态。
+在超管后台 `/admin/daily` 分别配置账号，仅填写对应字段的值。首次保存后可点「立即执行」核验。四项任务共用北京时间 08:30 的执行计划，提交后会重新读取当日状态。
 
 | 站点及任务 ID | 账号凭据 | 执行范围 |
 | --- | --- | --- |
@@ -282,7 +283,7 @@ AI 福利站和有道的接口字段名为 `accessToken` 和 `refreshToken`。�
 
 - 服务器不执行它（`runAll` 跳过、后台没有「立即执行」按钮），只存凭据、收结果、写日志；
 - 真正的签到与免费抽奖在 [`workers/`](workers/README.md) 里用 Chromium 完成，
-  由 [`.github/workflows/juejin-checkin.yml`](.github/workflows/juejin-checkin.yml) 每天 UTC 22:00 触发。
+  由 [`.github/workflows/juejin-checkin.yml`](.github/workflows/juejin-checkin.yml) 每天 UTC 00:30 触发。
 
 配置步骤：超管后台 `/admin/daily` 填掘金 Cookie（只填 `sessionid` 的值也可以，会自动补全）；
 GitHub 仓库里配 Variable `DAILY_SERVER` 和 Secret `CRON_SECRET`，
@@ -309,6 +310,7 @@ GitHub 仓库里配 Variable `DAILY_SERVER` 和 Secret `CRON_SECRET`，
 | `PUT /api/daily/admin/tasks/:task/enabled` | `super_admin` | 暂停/恢复定时执行，body `{"enabled":false}` |
 | `POST /api/daily/admin/login/lobsterai` | `super_admin` | 仅限本机，返回有道授权地址及加密保存结果（SSE） |
 | `POST /api/daily/admin/tasks/:task/run` | `super_admin` | 单任务立即执行，可传 `{"force":true}`。派猫任务传 `{"collectOnly":true}` 时只检查并领取奖励 |
+| `POST /api/daily/admin/tasks/catch-up` | `super_admin` | 按顺序补跑当前账号的服务端任务，例 `{"tasks":[{"id":"workbuddy-cn"},{"id":"workbuddy-travel","collectOnly":true}]}` |
 | `GET /api/daily/admin/logs` | `super_admin` | 执行日志，支持 `task`、`result`（`completed`、`pending`、`skipped`、`failed`）、`success`、`limit`、`offset` |
 | `GET /api/daily/admin/audits` | `super_admin` | 配置操作审计，支持 `task`、`limit`、`offset` |
 
@@ -316,7 +318,12 @@ GitHub 仓库里配 Variable `DAILY_SERVER` 和 Secret `CRON_SECRET`，
 
 审计与执行记录复用 `cron_runs`，按 `job` 前缀区分：执行记录统一为 `daily:<task>`（含全局任务 `daily:stock-digest`），配置操作为 `daily-config:<task>`。前缀由 `utils/cronJobs.js` 统一构造与解析；`daily:` 带冒号，天然不会匹配 `daily-config:`。日志查询按归属超管过滤普通任务，全局任务的结果对所有超管可见。
 
-失败告警按账号维度发送：站点执行失败或 worker 上报 `failed` 时，邮件只发给该凭据归属的超管邮箱（`users.email`）。超管未配置邮箱时不发信，只保留 `cron_runs` 记录；告警发送失败也不会改变任务结果。
+每轮按账号汇总失败项，只发给归属超管的邮箱（`users.email`）。没有失败或漏报时不发告警。未配置邮箱或发信失败不改变任务结果。
+
+- 每天 08:30 的服务端任务、掘金定时上报和周一至周五的股票日报属于同一轮。各来源完成后，系统只等待该账号启用的来源，收齐即发。签到成功但免费抽奖失败仍只写入掘金执行摘要。
+- 10:00 检查未收到的定时结果，将漏报和已知失败合并通知，不重新执行任务。已发过汇总的账号当天不再补发早间告警。调度时间均为北京时间，平台实际触发时间可能延后。
+- 15:00 检查旅行奖励、后台批量补跑各自单独汇总。单项立即执行、手动触发的掘金工作流和手动补发股票日报保持独立。
+- 早间各来源在 `cron_runs` 中使用 `morning:<北京时间日期>:<来源>` 记录完成状态及失败摘要。按账号复用 `daily_task_states` 的 `morning-alert` 租约和完成日期防重。这些内部记录不出现在后台任务列表和执行日志中。
 
 超管后台页面叫「每日任务」：签到站点之外，策略选股日报也作为全局任务列出（`id = stock-digest`，`executor = global`，`requiresCredentials = false`），可以在这里查看最近结果并手动触发。它没有凭据字段，`daily_task_states` 里只为开关留一行空凭据；执行记录落在 `cron_runs`（`job = daily:stock-digest`），并会出现在同一个执行日志里。
 

@@ -26,11 +26,15 @@
     },
     {
       "path": "/api/daily/run",
-      "schedule": "17 1 * * *"
+      "schedule": "30 0 * * *"
+    },
+    {
+      "path": "/api/daily/morning-alerts",
+      "schedule": "0 2 * * *"
     },
     {
       "path": "/api/daily/collect",
-      "schedule": "17 7 * * *"
+      "schedule": "0 7 * * *"
     }
   ]
 }

@@ -9,7 +9,7 @@ const router = express.Router();
 // Vercel cron 固定发 GET；保留 POST 便于手动 curl 触发补发
 async function handle(req, res, next) {
   try {
-    const outcome = await runStockDigest();
+    const outcome = await runStockDigest({ scheduled: req.method === "GET" });
     if (!outcome.success)
       return res.status(502).json({
         success: false,

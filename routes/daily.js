@@ -6,6 +6,7 @@ const cronAuth = require("../middleware/cronAuth");
 const { authMiddleware } = require("../middleware/auth");
 const { superAdminOnly } = require("../middleware/superAdmin");
 const { TaskError } = require("../utils/taskCredentials");
+const { isWeekday } = require("../services/daily/schedule");
 const lobsteraiLogin = require("../services/daily/lobsteraiLogin");
 const minimaxLogin = require("../services/daily/minimaxLogin");
 const {
@@ -36,12 +37,17 @@ function findTask(taskId) {
 }
 
 async function run(req, res) {
-  const result = await service.runAll();
+  const result = await service.runAll({ scheduled: req.method === "GET" });
   res.status(result.success ? 200 : 502).json(result);
 }
 
 // 个人运维入口：定时触发和手动补跑都只使用 Cron 密钥。
 router.route("/run").get(cronAuth, run).post(cronAuth, run);
+
+router.get("/morning-alerts", cronAuth, async (_req, res) => {
+  await service.flushMorning();
+  res.json({ success: true });
+});
 
 // 只收取已到达的旅行奖励，不重复签到或派出。
 router.get("/collect", cronAuth, async (req, res) => {
@@ -82,6 +88,7 @@ router.post("/report", cronAuth, async (req, res) => {
     status: req.body?.status,
     summary: req.body?.summary,
     durationMs: req.body?.durationMs,
+    scheduled: req.body?.scheduled === true,
   });
   res.json({ success: true, data });
 });
@@ -134,18 +141,17 @@ function resultFilter(result) {
 // 北京时间，测试会与 Vercel 和 GitHub Actions 的 UTC 计划核对。
 function scheduleMeta(task, today) {
   if (task.id === "stock-digest") {
-    const weekday = new Date(today).getUTCDay();
     return {
       schedule: "周一至周五 08:30",
-      scheduledToday: weekday >= 1 && weekday <= 5,
+      scheduledToday: isWeekday(today),
     };
   }
   if (task.id === "juejin")
-    return { schedule: "每天 06:00", scheduledToday: true };
+    return { schedule: "每天 08:30", scheduledToday: true };
   if (task.executor === "worker" || task.requiresCredentials === false)
     return {};
   return {
-    schedule: task.collectLater ? "09:17 派猫 · 15:17 领奖" : "每天 09:17",
+    schedule: task.collectLater ? "08:30 派猫 · 15:00 领奖" : "每天 08:30",
     scheduledToday: true,
   };
 }
@@ -441,6 +447,16 @@ router.put(
         ? await setGlobalEnabled(task.id, req.user.id, enabled)
         : await service.setEnabled(req.user.id, task.id, enabled);
     await audit(task.id, req.user, enabled ? "恢复定时执行" : "暂停定时执行");
+    res.json({ success: true, data });
+  },
+);
+
+router.post(
+  "/admin/tasks/catch-up",
+  authMiddleware,
+  superAdminOnly,
+  async (req, res) => {
+    const data = await service.catchUp(req.user.id, req.body?.tasks);
     res.json({ success: true, data });
   },
 );

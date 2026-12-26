@@ -12,8 +12,6 @@ const {
 const sites = [
   ["zfb", "聚合 API", "ai.zfb.la", { securityPath: "/profile" }],
   ["token-shop", "模型 Token 小店", "www.zdncp.com"],
-  ["xi", "汐のAPI", "api.203236.xyz"],
-  ["krisphyn", "Krisphyn API", "api.krisphyn.cc"],
   ["rplay", "RPlay 灵感实验室", "rplay.cc"],
   ["bytejump", "ByteJump", "ai.ajaxws.xyz", { manualCheckin: true }],
 ];

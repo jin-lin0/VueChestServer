@@ -7,6 +7,7 @@ async function withRouter(run) {
   process.env.CRON_SECRET = "test-cron-secret";
   let executions = 0;
   const rounds = [];
+  let flushes = 0;
   const configurations = [];
   const reports = [];
   const previous = new Map();
@@ -34,6 +35,7 @@ async function withRouter(run) {
           rounds.push(options);
           return { success: true, results: [] };
         },
+        flushMorning: async () => { flushes++; },
         workerCredentials: async () => {
           const error = new Error("尚未录入该站点的凭据，请先在超管后台配置");
           error.status = 404;
@@ -76,6 +78,7 @@ async function withRouter(run) {
   try {
     await run({
       executions: () => executions,
+      flushes: () => flushes,
       rounds,
       configurations,
       reports,
@@ -97,8 +100,8 @@ async function withRouter(run) {
   }
 }
 
-test("定时 GET 与手动 POST 共用 Cron 密钥，无需 VueChest 登录", async () =>
-  withRouter(async ({ request, executions }) => {
+test("定时 GET 与手动 POST 共用 Cron 密钥，只有定时执行加入早间汇总", async () =>
+  withRouter(async ({ request, executions, rounds }) => {
     for (const method of ["GET", "POST"]) {
       assert.equal(
         (
@@ -111,6 +114,19 @@ test("定时 GET 与手动 POST 共用 Cron 密钥，无需 VueChest 登录", as
       );
     }
     assert.equal(executions(), 2);
+    assert.deepEqual(rounds, [{ scheduled: true }, { scheduled: false }]);
+  }));
+
+test("早间漏报检查需要 Cron 密钥，不重跑任务", async () =>
+  withRouter(async ({ request, flushes, executions }) => {
+    assert.equal((await request("/morning-alerts")).status, 401);
+    assert.equal(flushes(), 0);
+    const response = await request("/morning-alerts", {
+      headers: { Authorization: "Bearer test-cron-secret" },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(flushes(), 1);
+    assert.equal(executions(), 0);
   }));
 
 test("普通访问、管理员令牌和缺失 Cron 密钥都不能执行", async () =>
@@ -150,7 +166,7 @@ test("下午的领奖入口需要 Cron 密钥，仅运行收取轮次", async ()
     assert.ok(
       require("../vercel.json").crons.some(
         (item) =>
-          item.path === "/api/daily/collect" && item.schedule === "17 7 * * *",
+          item.path === "/api/daily/collect" && item.schedule === "0 7 * * *",
       ),
     );
   }));
@@ -256,6 +272,7 @@ test("worker 结果上报需要 Cron 密钥，并原样交给服务层", async (
     const body = JSON.stringify({
       ownerId: 2,
       task: "juejin",
+      scheduled: true,
       status: "success",
       summary: "签到成功，+5 矿石",
       durationMs: 12345,
@@ -280,6 +297,7 @@ test("worker 结果上报需要 Cron 密钥，并原样交给服务层", async (
       {
         ownerId: 2,
         task: "juejin",
+        scheduled: true,
         status: "success",
         summary: "签到成功，+5 矿石",
         durationMs: 12345,

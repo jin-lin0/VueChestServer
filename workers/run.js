@@ -41,7 +41,7 @@ if (!server || !secret)
 runTask({
   task,
   flow,
-  client: createClient({ server, secret }),
+  client: createClient({ server, secret, scheduled: process.env.GITHUB_EVENT_NAME === "schedule" }),
   launcher: chromium,
 })
   .then((result) => {
