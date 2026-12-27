@@ -44,6 +44,7 @@ app.use("/api/auth", authRouter);
 // 网易云音乐 API 路由
 const neteaseRouter = require("./routes/netease");
 app.use("/api/netease", neteaseRouter);
+app.use("/api/rhythm", require("./routes/rhythm"));
 
 // B站字幕提取路由
 const bilibiliRouter = require("./routes/bilibili");
