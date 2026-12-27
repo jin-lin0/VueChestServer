@@ -53,25 +53,22 @@ async function recordPlay(play) {
   }
 }
 
-async function topSongs(sort) {
+async function topSongs() {
   const plays = fn("COUNT", col("id"));
-  const best = fn("MAX", col("score"));
-  const order = sort === "score" ? [best, plays] : [plays, best];
   const rows = await RhythmPlay.findAll({
     attributes: [
       "songId",
       [fn("MAX", col("title")), "title"],
       [fn("MAX", col("artist")), "artist"],
       [plays, "plays"],
-      [best, "bestScore"],
     ],
     group: ["songId"],
-    order: [[order[0], "DESC"], [order[1], "DESC"], ["songId", "ASC"]],
+    order: [[plays, "DESC"], ["songId", "ASC"]],
     limit: 100,
     raw: true,
   });
-  return rows.map(({ songId, title, artist, plays, bestScore }) => ({
-    id: songId, title, artist, plays: Number(plays), bestScore: Number(bestScore),
+  return rows.map(({ songId, title, artist, plays }) => ({
+    id: songId, title, artist, plays: Number(plays),
   }));
 }
 

@@ -7,11 +7,10 @@ const readLimit = createIpRateLimit({ scope: "曲目榜" });
 const writeLimit = createIpRateLimit({ scope: "演奏结算", limit: 20, windowMs: 60000 });
 
 router.get("/ranking", readLimit, async (req, res) => {
-  const { sort = "plays" } = req.query;
-  if (sort !== "plays" && sort !== "score") {
+  if (req.query.sort !== undefined && req.query.sort !== "plays") {
     return res.status(400).json({ success: false, error: "无效的榜单类型" });
   }
-  const data = await topSongs(sort);
+  const data = await topSongs();
   res.set("Cache-Control", "no-store").json({ success: true, data });
 });
 

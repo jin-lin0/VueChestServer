@@ -37,18 +37,20 @@ test("重试同一局时不更新原始成绩，数据库异常仍上报", async
   await assert.rejects(() => recordPlay(play), /database unavailable/);
 });
 
-test("两个榜单按歌曲 ID 分组，次排序打破平局，最多一百首", async (t) => {
+test("全站热玩按次数降序，平局只看歌曲 ID，不返回最高分", async (t) => {
   const query = t.mock.method(RhythmPlay, "findAll", async () => [
-    { songId: "42", title: "测试", artist: "歌手", plays: "5", bestScore: 700000 },
+    { songId: "42", title: "测试", artist: "歌手", plays: "5" },
   ]);
-  for (const [mode, order] of [["plays", ["COUNT", "MAX"]], ["score", ["MAX", "COUNT"]]]) {
-    assert.deepEqual(await topSongs(mode), [
-      { id: "42", title: "测试", artist: "歌手", plays: 5, bestScore: 700000 },
-    ]);
-    const options = query.mock.calls.at(-1).arguments[0];
-    assert.deepEqual(options.group, ["songId"]);
-    assert.equal(options.limit, 100);
-    assert.deepEqual(options.order.slice(0, 2).map(([expr]) => expr.fn), order);
-    assert.deepEqual(options.order[2], ["songId", "ASC"]);
-  }
+  assert.deepEqual(await topSongs(), [
+    { id: "42", title: "测试", artist: "歌手", plays: 5 },
+  ]);
+  const options = query.mock.calls[0].arguments[0];
+  assert.deepEqual(options.group, ["songId"]);
+  assert.equal(options.limit, 100);
+  assert.deepEqual(options.attributes.map((item) => Array.isArray(item) ? item[1] : item),
+    ["songId", "title", "artist", "plays"]);
+  assert.equal(options.order.length, 2);
+  assert.equal(options.order[0][0].fn, "COUNT");
+  assert.equal(options.order[0][1], "DESC");
+  assert.deepEqual(options.order[1], ["songId", "ASC"]);
 });
