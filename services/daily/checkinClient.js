@@ -68,6 +68,8 @@ function createClient({ origin, name, signal, fetchImpl = fetch }) {
     }
     const json = await response.json().catch(() => null);
     const { status } = response;
+    if (json?.code === "AUTH_USER_DISABLED")
+      throw new TaskError(`${name} 账号已被禁用`, "DAILY_ACCOUNT_DISABLED");
     if (status === 401 || [401, "401"].includes(json?.code))
       throw authError(name);
     if (accept?.(json, status)) return json;

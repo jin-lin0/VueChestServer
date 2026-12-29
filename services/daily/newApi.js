@@ -8,10 +8,9 @@ const {
   unconfirmed,
 } = require("./checkinClient");
 
-// 只向各站自己的固定域名发送面板访问令牌。模型 Token 小店已从 bc.sn.cn 迁至 www.zdncp.com。
+// 只向各站自己的固定域名发送面板访问令牌。
 const sites = [
   ["zfb", "聚合 API", "ai.zfb.la", { securityPath: "/profile" }],
-  ["token-shop", "模型 Token 小店", "www.zdncp.com"],
   ["rplay", "RPlay 灵感实验室", "rplay.cc"],
   ["bytejump", "ByteJump", "ai.ajaxws.xyz", { manualCheckin: true }],
 ];

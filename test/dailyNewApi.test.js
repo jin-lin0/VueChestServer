@@ -42,7 +42,6 @@ function fixture(...responses) {
 
 const sites = [
   ["zfb", "ai.zfb.la", "/profile"],
-  ["token-shop", "www.zdncp.com", "/security"],
   ["rplay", "rplay.cc", "/security"],
   ["bytejump", "ai.ajaxws.xyz", "/security"],
 ];
@@ -118,6 +117,18 @@ test("校验面板令牌只读签到状态，不接受模型密钥或 Cookie", a
     task.verifyCredentials(fixture({ success: false, message: "insufficient scope " + token })),
     (e) => e.code === "DAILY_FORBIDDEN" && !e.message.includes(token),
   );
+});
+
+test("New API 明确停用账号时不提示更新令牌", async () => {
+  const f = fixture(
+    settings(),
+    Response.json({ code: "AUTH_USER_DISABLED", message: token }, { status: 401 }),
+  );
+  await assert.rejects(task.run(f), {
+    code: "DAILY_ACCOUNT_DISABLED",
+    message: task.name + " 账号已被禁用",
+  });
+  assert.ok(f.calls.every((call) => call.method === "GET"));
 });
 
 test("按站点当前单位换算奖励，已签只查询，不重复提交", async () => {
