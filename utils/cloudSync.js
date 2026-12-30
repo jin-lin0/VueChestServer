@@ -5,6 +5,7 @@ const SYNC_CATEGORY_KEYS = [
   "api-manager",
   "music",
   "stock",
+  "games",
 ];
 
 const SYNC_CATEGORY_SET = new Set(SYNC_CATEGORY_KEYS);
@@ -110,7 +111,81 @@ function sanitizeSelectiveSyncConfig(raw) {
   };
 }
 
+function conflict() {
+  return validationError("云端数据已更新，请刷新后重试", 409, "SYNC_CONFLICT");
+}
+
+// 客户端只提交所选分类。其他分类以加锁后读到的最新值为准。
+function mergeSelectiveSync(previous, patch, base, remove = false) {
+  const categories = { ...previous?.categories };
+  for (const id of patch.selection) {
+    if (id === "workspace") continue;
+    const current = categories[id]?.updatedAt ?? null;
+    if (base?.[id] !== current) throw conflict();
+    if (remove) {
+      delete categories[id];
+    } else {
+      const entry = patch.categories[id];
+      if (!entry) throw validationError("缺少所选分类数据");
+      categories[id] = {
+        ...entry,
+        updatedAt: Math.max(Date.now(), (current ?? 0) + 1),
+      };
+    }
+  }
+  if (remove && !Object.keys(categories).length) return null;
+  // 限额也要覆盖合并后保留的分类。
+  return sanitizeSelectiveSyncConfig({
+    selection: patch.selection,
+    categories,
+    updatedAt: Date.now(),
+  });
+}
+
+function mergeWorkspace(previous, config, base) {
+  const current = previous?.updatedAt ?? null;
+  if (base !== current) throw conflict();
+  if (!config) return null;
+  // 同一毫秒内也要产生新版本，不能让客户端时钟决定后续写入顺序。
+  return { ...config, updatedAt: Math.max(Date.now(), (current ?? 0) + 1) };
+}
+
+function mergeCloudSelection(previous, patch, base, remove, workspace) {
+  const next = { ...previous };
+  if (patch.selection.includes("workspace")) {
+    if (!remove && !workspace) throw validationError("缺少工作区布局");
+    next.workspace = mergeWorkspace(previous.workspace, remove ? null : workspace, base?.workspace);
+  }
+  next.selectiveSync = mergeSelectiveSync(previous.selectiveSync, patch, base, remove);
+  return next;
+}
+
+function createCloudWriter(User, UserWorkspace) {
+  return (userId, change) =>
+    User.sequelize.transaction(async (transaction) => {
+      // 首次同步还没有工作区行，统一按账号加锁，覆盖创建、修改和删除。
+      const options = { transaction, lock: transaction.LOCK.UPDATE };
+      const owner = await User.findByPk(userId, { ...options, attributes: ["id"] });
+      if (!owner) throw validationError("账号不存在", 404);
+      let row = await UserWorkspace.findOne({ ...options, where: { userId } });
+      const next = change(splitCloudEnvelope(row?.config));
+      if (!next.workspace && !next.selectiveSync) {
+        if (row) await row.destroy({ transaction });
+        return { ...next, updatedAt: null };
+      }
+      const config = createCloudEnvelope(next.workspace, next.selectiveSync);
+      if (row) await row.update({ config }, { transaction });
+      else row = await UserWorkspace.create({ userId, config }, { transaction });
+      return { ...next, updatedAt: row.updatedAt.toISOString() };
+    });
+}
+
 module.exports = {
+  createCloudWriter,
+  mergeWorkspace,
+  mergeCloudSelection,
+  mergeSelectiveSync,
+  conflict,
   SYNC_CATEGORY_KEYS,
   splitCloudEnvelope,
   createCloudEnvelope,

@@ -18,13 +18,9 @@ const {
   normalizeInstalledAppIds,
   selectExistingAppIds,
 } = require("../utils/installedApps");
-const {
-  splitCloudEnvelope,
-  createCloudEnvelope,
-  sanitizeSelectiveSyncConfig,
-} = require("../utils/cloudSync");
+const { createCloudWriter } = require("../utils/cloudSync");
+const { registerCloudRoutes } = require("./cloudSync");
 const { createLoginSession } = require("../services/authSessionService");
-const { sanitizeWorkspaceConfig } = require("../utils/workspaceConfig");
 const {
   clientIpOf,
   loginAttemptKey,
@@ -585,107 +581,10 @@ const withWorkspace = withAccountFields([], [
   { association: "workspace", attributes: ["config", "updatedAt"], required: false },
 ]);
 
-function readCloudConfig(key) {
-  return (_req, res) => {
-    const { workspace } = res.locals.account;
-    const config = workspace ? splitCloudEnvelope(workspace.config)[key] : null;
-    res.json({
-      success: true,
-      data: config ? { config, updatedAt: workspace.updatedAt.toISOString() } : null,
-    });
-  };
-}
-
-router.get("/workspace", withWorkspace, readCloudConfig("workspace"));
-
-router.put("/workspace", authMiddleware, async (req, res) => {
-  const config = sanitizeWorkspaceConfig(req.body?.config);
-  let workspace = await UserWorkspace.findOne({
-    where: { userId: req.user.id },
-  });
-  const previous = splitCloudEnvelope(workspace?.config);
-  const envelope = createCloudEnvelope(config, previous.selectiveSync);
-
-  if (workspace) {
-    await workspace.update({ config: envelope });
-  } else {
-    workspace = await UserWorkspace.create({
-      userId: req.user.id,
-      config: envelope,
-    });
-  }
-
-  res.json({
-    success: true,
-    data: {
-      config,
-      updatedAt: workspace.updatedAt.toISOString(),
-    },
-  });
-});
-
-router.delete("/workspace", authMiddleware, async (req, res) => {
-  const workspace = await UserWorkspace.findOne({
-    where: { userId: req.user.id },
-  });
-  if (workspace) {
-    const previous = splitCloudEnvelope(workspace.config);
-    if (previous.selectiveSync) {
-      await workspace.update({
-        config: createCloudEnvelope(null, previous.selectiveSync),
-      });
-    } else {
-      await workspace.destroy();
-    }
-  }
-  res.json({ success: true });
-});
-
-// ─── 选择性云同步 ───────────────────────────
-
-router.get("/sync", withWorkspace, readCloudConfig("selectiveSync"));
-
-router.put("/sync", authMiddleware, async (req, res) => {
-  const config = sanitizeSelectiveSyncConfig(req.body?.config);
-  let workspace = await UserWorkspace.findOne({
-    where: { userId: req.user.id },
-  });
-  const previous = splitCloudEnvelope(workspace?.config);
-  const envelope = createCloudEnvelope(previous.workspace, config);
-
-  if (workspace) {
-    await workspace.update({ config: envelope });
-  } else {
-    workspace = await UserWorkspace.create({
-      userId: req.user.id,
-      config: envelope,
-    });
-  }
-
-  res.json({
-    success: true,
-    data: {
-      config,
-      updatedAt: workspace.updatedAt.toISOString(),
-    },
-  });
-});
-
-router.delete("/sync", authMiddleware, async (req, res) => {
-  const workspace = await UserWorkspace.findOne({
-    where: { userId: req.user.id },
-  });
-  if (workspace) {
-    const previous = splitCloudEnvelope(workspace.config);
-    if (previous.workspace) {
-      await workspace.update({
-        config: createCloudEnvelope(previous.workspace, null),
-      });
-    } else {
-      await workspace.destroy();
-    }
-  }
-  res.json({ success: true });
+registerCloudRoutes(router, {
+  authMiddleware,
+  withWorkspace,
+  writeCloud: createCloudWriter(User, UserWorkspace),
 });
 
 module.exports = router;
