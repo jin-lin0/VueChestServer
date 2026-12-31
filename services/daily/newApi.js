@@ -1,12 +1,11 @@
 const { TaskError } = require("../../utils/taskCredentials");
+const { createClient, amount, responseError, unconfirmed } = require("./checkinClient");
 const {
-  createClient,
-  secret,
-  amount,
-  authError,
-  responseError,
-  unconfirmed,
-} = require("./checkinClient");
+  siteFetch,
+  validateCredentials,
+  requiresVerification,
+  requireSuccess,
+} = require("./newApiClient");
 
 // 只向各站自己的固定域名发送面板访问令牌。
 const sites = [
@@ -19,24 +18,6 @@ const path = "/api/user/checkin";
 const timeZone = "Asia/Shanghai";
 const inactive = { status: "inactive", summary: "站点未开启签到" };
 const manual = { status: "manual", summary: "请在官网钱包完成验证并签到" };
-
-// 只在部署环境配置了代理时使用它，遵循 NO_PROXY，不改变其他任务的全局请求设置。
-let dispatcher;
-function siteFetch(url, options) {
-  const { HTTPS_PROXY, https_proxy, HTTP_PROXY, http_proxy } = process.env;
-  if (!(https_proxy || HTTPS_PROXY || http_proxy || HTTP_PROXY)) return fetch(url, options);
-  const { EnvHttpProxyAgent } = require("undici");
-  dispatcher ??= new EnvHttpProxyAgent();
-  return fetch(url, { ...options, dispatcher });
-}
-
-function validateCredentials(input) {
-  const raw = typeof input?.accessToken === "string" ? input.accessToken.trim() : "";
-  const accessToken = secret(raw.replace(/^Bearer\s+/i, ""), "面板访问令牌");
-  if (/^sk-/i.test(accessToken) || /^(?:cookie:|session=|https?:)/i.test(accessToken))
-    throw new TaskError("请使用面板访问令牌", "INVALID_DAILY_CREDENTIALS", 400);
-  return { accessToken };
-}
 
 // 各站的 quota 单位、汇率和符号不同，无法换算时只显示原始额度。
 function rewardText(quota, settings) {
@@ -61,24 +42,6 @@ function rewardText(quota, settings) {
   const value = Number(((raw / unit) * rate).toFixed(8));
   if (!Number.isFinite(value) || (raw > 0 && !value)) return fallback;
   return type === "CUSTOM" ? value + " " + symbol : symbol + value;
-}
-
-function requiresVerification(reply) {
-  return [reply?.message, reply?.code].some(
-    (value) =>
-      typeof value === "string" &&
-      /turnstile|captcha|人机验证|安全验证|验证码|真人验证|human verification/i.test(value),
-  );
-}
-
-function requireSuccess(reply, name) {
-  if (reply?.success === true && reply.data && typeof reply.data === "object") return reply.data;
-  const message = [reply?.message, reply?.code].filter((v) => typeof v === "string").join(" ");
-  if (/权限|scope|permission|forbidden|access.denied/i.test(message))
-    throw new TaskError(name + " 访问被拒绝，请检查钱包权限", "DAILY_FORBIDDEN");
-  if (/未登录|令牌|登录已|鉴权|unauthorized|auth_|token|not logged in/i.test(message))
-    throw authError(name);
-  throw responseError(name);
 }
 
 function createTask([slug, name, host, siteOptions = {}]) {

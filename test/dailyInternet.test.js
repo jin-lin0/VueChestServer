@@ -3,11 +3,13 @@ const assert = require("node:assert/strict");
 const { tasks } = require("../services/daily/registry");
 const music = require("../services/daily/neteaseMusic");
 const rain = require("../services/daily/rainyun");
+const twelveZX = require("../services/daily/12zx");
 
 const day = "2026-12-25";
 const cases = new Map([
   [music, [{ cookie: "MUSIC_U=example==; __csrf=csrf" }, "https://music.163.com"]],
   [rain, [{ apiKey: "example" }, "https://api.v2.rainyun.com"]],
+  [twelveZX, [{ accessToken: "example" }, "https://api.12zx.net"]],
 ]);
 
 function setup(task, ...responses) {
@@ -59,11 +61,25 @@ const rainState = (Status) => ({
     { Name: "每日签到", Status, Points: 500 },
   ],
 });
+const zxState = (checked, extra = {}) => ({
+  success: true,
+  data: {
+    date: day,
+    enabled: true,
+    today_checked_in: checked,
+    records: checked ? [{ checkin_date: day }] : [],
+    reward_points: 49,
+    continuous_days: checked ? 1 : 0,
+    total_days: checked ? 1 : 0,
+    ...extra,
+  },
+});
 
 test("常用站点注册为服务器任务，保存前只校验登录或签到状态", async () => {
   for (const [task, response, endpoint] of [
     [music, { code: 200, account: { id: 23 } }, "/weapi/w/nuser/account/get"],
     [rain, rainState(1), "/user/reward/tasks"],
+    [twelveZX, zxState(false), "/api/user/checkin"],
   ]) {
     assert.ok(tasks.includes(task));
     assert.equal(task.timeZone, "Asia/Shanghai");
@@ -80,6 +96,7 @@ test("登录失效时拒绝保存，日志不含凭据", async () => {
   for (const [task, response] of [
     [music, { code: 200, account: null, profile: null }],
     [rain, Response.json({ code: 30002, message: "example" }, { status: 403 })],
+    [twelveZX, Response.json({ success: false, message: "example" }, { status: 401 })],
   ]) {
     await assert.rejects(
       setup(task, response).verify(),
@@ -224,9 +241,81 @@ test("领取超时只复查，禁止自动重发签到", async () => {
   for (const [task, before, after] of [
     [music, musicState(false), musicState(true)],
     [rain, rainState(1), rainState(2)],
+    [twelveZX, zxState(false), zxState(true)],
   ]) {
     const f = setup(task, before, new Error("example"), after);
     assert.equal((await f.run()).status, "already_done");
     assert.equal(f.calls.length, 3);
   }
+});
+
+test("12ZX 已在全站签到时只读当天记录，未签时仅向钱包签到接口空提交一次", async () => {
+  const done = setup(twelveZX, zxState(true));
+  assert.deepEqual(await done.run(), {
+    status: "already_done",
+    summary: "今日已签到，获得 49 算力，连续 1 天",
+  });
+  assert.deepEqual(done.calls.map((c) => c.method), ["GET"]);
+
+  const receipt = { success: true, data: { awarded_points: 50 } };
+  const f = setup(twelveZX, zxState(false), receipt, zxState(true));
+  f.options.credentials = { accessToken: " Bearer example ", origin: "https://example.org" };
+  assert.deepEqual(await f.run(), {
+    status: "success",
+    summary: "签到成功，获得 50 算力，连续 1 天",
+  });
+  assert.deepEqual(f.calls.map((c) => c.method), ["GET", "POST", "GET"]);
+  for (const c of f.calls) {
+    assert.equal(c.url.href, "https://api.12zx.net/api/user/checkin");
+    assert.equal(c.headers.Authorization, "example");
+    assert.equal(c.body, undefined);
+    assert.equal(c.headers["Content-Type"], undefined);
+  }
+});
+
+test("12ZX 拒绝模型密钥、异常状态与跨日记录，活动关闭不提交", async () => {
+  for (const accessToken of ["sk-model", "session=example", "x\r\ny"]) {
+    assert.throws(() => twelveZX.validateCredentials({ accessToken }), {
+      code: "INVALID_DAILY_CREDENTIALS",
+    });
+  }
+  const disabled = { success: true, data: { enabled: false } };
+  assert.equal((await setup(twelveZX, disabled).run()).status, "inactive");
+  await assert.rejects(setup(twelveZX, disabled).verify(), { code: "DAILY_INACTIVE" });
+  for (const [state, code] of [
+    [zxState(false, { today_checked_in: "false" }), "DAILY_RESPONSE"],
+    [zxState(false, { date: "2026-12-24" }), "DAILY_UNCONFIRMED"],
+    [zxState(false, { records: [{ checkin_date: day }] }), "DAILY_UNCONFIRMED"],
+    [zxState(true, { records: [] }), "DAILY_UNCONFIRMED"],
+  ]) {
+    const f = setup(twelveZX, state);
+    await assert.rejects(f.run(), { code });
+    assert.equal(f.calls.length, 1);
+  }
+});
+
+test("12ZX 并发签到、丢失回执都以复查为准，验证或权限不足不报成功", async () => {
+  const ready = zxState(false);
+  const duplicate = { success: false, message: "今日已签到" };
+  for (const reply of [
+    new Response(null, { status: 409 }),
+    duplicate,
+    { success: true, data: { awarded_points: 0 } },
+  ]) {
+    const f = setup(twelveZX, ready, reply, zxState(true));
+    assert.equal((await f.run()).status, "already_done");
+    assert.deepEqual(f.calls.map((c) => c.method), ["GET", "POST", "GET"]);
+  }
+  for (const reply of [duplicate, { success: true }, new Error("timeout")]) {
+    const f = setup(twelveZX, ready, reply, ready);
+    await assert.rejects(f.run(), { code: "DAILY_UNCONFIRMED" });
+    assert.deepEqual(f.calls.map((c) => c.method), ["GET", "POST", "GET"]);
+  }
+  const forbidden = (message) => Response.json({ success: false, message }, { status: 403 });
+  const manual = setup(twelveZX, ready, forbidden("人机验证 example"));
+  assert.equal((await manual.run()).status, "manual");
+  await assert.rejects(
+    setup(twelveZX, ready, forbidden("权限不足 example")).run(),
+    (e) => e.code === "DAILY_FORBIDDEN" && !e.message.includes("example"),
+  );
 });

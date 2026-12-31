@@ -34,7 +34,7 @@ function unconfirmed(name) {
 
 // 站点与路径由各适配器指定。外部响应、错误原文可能含有凭据，不能写进任务日志。
 function createClient({ origin, name, signal, fetchImpl = fetch }) {
-  return async (path, { headers, body, accept } = {}) => {
+  return async (path, { headers, body, accept, method } = {}) => {
     const url = new URL(path, origin);
     if (url.origin !== origin || url.username || url.password)
       throw responseError(name);
@@ -43,7 +43,7 @@ function createClient({ origin, name, signal, fetchImpl = fetch }) {
     let response;
     try {
       response = await fetchImpl(url.href, {
-        method: body === undefined ? "GET" : "POST",
+        method: method ?? (body === undefined ? "GET" : "POST"),
         headers: {
           Accept: "application/json",
           ...(body !== undefined && {

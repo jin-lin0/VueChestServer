@@ -3,6 +3,7 @@ const workbuddyTravel = require("./workbuddyTravel");
 const modelscope = require("./modelscope");
 const apifuli = require("./apifuli");
 const xingchi = require("./xingchi");
+const twelveZX = require("./12zx");
 const minimax = require("./minimax");
 const newApiTasks = require("./newApi");
 const lingxi = require("./lingxi");
@@ -25,6 +26,7 @@ const tasks = [
   modelscope,
   apifuli,
   xingchi,
+  twelveZX,
   minimax,
   lingxi,
   lobsterai,
