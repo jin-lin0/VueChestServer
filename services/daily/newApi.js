@@ -11,7 +11,6 @@ const {
 const sites = [
   ["zfb", "聚合 API", "ai.zfb.la", { securityPath: "/profile" }],
   ["rplay", "RPlay 灵感实验室", "rplay.cc"],
-  ["bytejump", "ByteJump", "ai.ajaxws.xyz", { manualCheckin: true }],
 ];
 
 const path = "/api/user/checkin";
@@ -45,7 +44,7 @@ function rewardText(quota, settings) {
 }
 
 function createTask([slug, name, host, siteOptions = {}]) {
-  const { securityPath = "/security", manualCheckin = false } = siteOptions;
+  const { securityPath = "/security" } = siteOptions;
   const origin = "https://" + host;
 
   function client({
@@ -105,11 +104,7 @@ function createTask([slug, name, host, siteOptions = {}]) {
     }
     if (before.checked) return completed(true, before.quota);
     // 标准 New API 的 Turnstile 校验位于签到提交路由。分支站点也可能在提交时单独提示验证。
-    if (
-      settings.turnstile_check === true ||
-      settings.checkin_captcha_enabled === true ||
-      (manualCheckin && settings.captcha_enabled === true)
-    )
+    if (settings.turnstile_check === true || settings.checkin_captcha_enabled === true)
       return manual;
 
     // 每轮最多提交一次。并发签到、请求超时都只读回当日结果，不能据错误文案报成功。
@@ -139,7 +134,6 @@ function createTask([slug, name, host, siteOptions = {}]) {
     timeZone,
     site: {
       href: origin + "/wallet",
-      manualCheckin,
       credentialHref: origin + securityPath,
       credentialTitle:
         securityPath === "/profile" ? "个人资料 · 获取令牌" : "安全与访问 · 创建令牌",

@@ -430,7 +430,7 @@ test("任务列表只查三批，复用凭据状态，按归属与任务挑选�
     }
     runRows.push({ id: 15, job: "daily:apifuli", ownerId: 2, success: false, detail: "其他账号" });
     const { data } = await (await request("/admin/tasks")).json();
-    assert.equal(data.items.length, 18);
+    assert.equal(data.items.length, 17);
     assert.deepEqual(listReads.map((read) => read.type), ["states", "groups", "runs"]);
     assert.deepEqual(listReads[0].attributes, ["id", "enabled", "lastCompletedDate", "leaseUntil"]);
     assert.equal(new Set(listReads[0].where.id[Op.in]).size, data.items.length);
@@ -480,10 +480,7 @@ test("后台展示的北京时间与两个调度器的计划一致，周日不�
     assert.equal(tasks["12zx"].site.credentialHref, "https://api.12zx.net/settings?tab=tokens");
     assert.equal(tasks.nodeloc.site.href, "https://www.nodeloc.com/points");
     const sites = Object.values(tasks).filter(item => item.id.startsWith("newapi-"));
-    assert.deepEqual(sites.map((site) => site.id), [
-      "newapi-zfb", "newapi-rplay", "newapi-bytejump",
-    ]);
-    assert.deepEqual(sites.filter(item => item.site.manualCheckin).map(item => item.id), ["newapi-bytejump"]);
+    assert.deepEqual(sites.map((site) => site.id), ["newapi-zfb", "newapi-rplay"]);
     for (const item of sites) {
       assert.equal(item.executor, "server");
       assert.equal(item.schedule, "每天 08:30");
@@ -567,13 +564,13 @@ test("执行日志按完成、待领奖、待验证、跳过和失败分别计�
 
 test("新站点待验证不计入已完成或派猫待领奖", async () => {
   await withRouter(async ({ request, runRows, stateRows }) => {
-    stateRows.push({ id: "1:newapi-bytejump", enabled: true });
+    stateRows.push({ id: "1:newapi-rplay", enabled: true });
     runRows.push({
-      id: 37, job: "daily:newapi-bytejump", ownerId: 1, success: true, durationMs: 120,
+      id: 37, job: "daily:newapi-rplay", ownerId: 1, success: true, durationMs: 120,
       detail: "manual: 请在官网完成验证", createdAt: "2026-11-08T01:30:00.000Z",
     });
     const { data } = await (await request("/admin/tasks")).json();
-    const item = data.items.find(row => row.id === "newapi-bytejump");
+    const item = data.items.find(row => row.id === "newapi-rplay");
     assert.equal(item.lastRun.status, "manual");
     assert.equal(item.todayCompleted, false);
     assert.equal(item.pending, false);

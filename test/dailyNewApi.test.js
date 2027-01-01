@@ -43,7 +43,6 @@ function fixture(...responses) {
 const sites = [
   ["zfb", "ai.zfb.la", "/profile"],
   ["rplay", "rplay.cc", "/security"],
-  ["bytejump", "ai.ajaxws.xyz", "/security"],
 ];
 
 for (const [slug, host, entry] of sites) {
@@ -82,14 +81,14 @@ for (const [slug, host, entry] of sites) {
   });
 }
 
-test("ByteJump 开启验证码时只读取状态，官网签到后核对为已完成", async () => {
-  const bytejump = providers.find((item) => item.id === "newapi-bytejump");
+const [task] = providers;
+test("开启签到验证码时只读取状态，官网签到后核对为已完成", async () => {
   for (const [state, status] of [
     [ready, "manual"],
     [done, "already_done"],
   ]) {
-    const f = fixture(settings({ captcha_enabled: true }), state);
-    assert.equal((await bytejump.run(f)).status, status);
+    const f = fixture(settings({ checkin_captcha_enabled: true }), state);
+    assert.equal((await task.run(f)).status, status);
     assert.deepEqual(
       f.calls.map((c) => c.method),
       ["GET", "GET"],
@@ -97,7 +96,6 @@ test("ByteJump 开启验证码时只读取状态，官网签到后核对为已�
   }
 });
 
-const [task] = providers;
 test("校验面板令牌只读签到状态，不接受模型密钥或 Cookie", async () => {
   for (const accessToken of ["", "sk-fake", "Bearer sk-fake", "session=example", "x\r\ny"]) {
     assert.throws(() => task.validateCredentials({ accessToken }), {
