@@ -268,6 +268,7 @@ async function withRouter(run) {
         ...require("../services/daily/newApi"),
         require("../services/daily/neteaseMusic"),
         require("../services/daily/rainyun"),
+        require("../services/daily/nodeloc"),
       ],
       globalTasks: [
         {
@@ -429,7 +430,7 @@ test("任务列表只查三批，复用凭据状态，按归属与任务挑选�
     }
     runRows.push({ id: 15, job: "daily:apifuli", ownerId: 2, success: false, detail: "其他账号" });
     const { data } = await (await request("/admin/tasks")).json();
-    assert.equal(data.items.length, 17);
+    assert.equal(data.items.length, 18);
     assert.deepEqual(listReads.map((read) => read.type), ["states", "groups", "runs"]);
     assert.deepEqual(listReads[0].attributes, ["id", "enabled", "lastCompletedDate", "leaseUntil"]);
     assert.equal(new Set(listReads[0].where.id[Op.in]).size, data.items.length);
@@ -477,6 +478,7 @@ test("后台展示的北京时间与两个调度器的计划一致，周日不�
     assert.equal(tasks.modelscope.schedule, "每天 08:30");
     assert.equal(tasks["12zx"].site.href, "https://api.12zx.net/topup");
     assert.equal(tasks["12zx"].site.credentialHref, "https://api.12zx.net/settings?tab=tokens");
+    assert.equal(tasks.nodeloc.site.href, "https://www.nodeloc.com/points");
     const sites = Object.values(tasks).filter(item => item.id.startsWith("newapi-"));
     assert.deepEqual(sites.map((site) => site.id), [
       "newapi-zfb", "newapi-rplay", "newapi-bytejump",
@@ -500,6 +502,7 @@ test("后台展示的北京时间与两个调度器的计划一致，周日不�
       teleagent: ["operationToken"],
       "netease-music": ["cookie"],
       rainyun: ["apiKey"],
+      nodeloc: ["nl_session"],
     })) {
       const item = tasks[id];
       assert.equal(item.schedule, "每天 08:30");

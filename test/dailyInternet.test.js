@@ -4,12 +4,14 @@ const { tasks } = require("../services/daily/registry");
 const music = require("../services/daily/neteaseMusic");
 const rain = require("../services/daily/rainyun");
 const twelveZX = require("../services/daily/12zx");
+const nodeloc = require("../services/daily/nodeloc");
 
 const day = "2026-12-25";
 const cases = new Map([
   [music, [{ cookie: "MUSIC_U=example==; __csrf=csrf" }, "https://music.163.com"]],
   [rain, [{ apiKey: "example" }, "https://api.v2.rainyun.com"]],
   [twelveZX, [{ accessToken: "example" }, "https://api.12zx.net"]],
+  [nodeloc, [{ nl_session: "example" }, "https://www.nodeloc.com"]],
 ]);
 
 function setup(task, ...responses) {
@@ -74,12 +76,17 @@ const zxState = (checked, extra = {}) => ({
     ...extra,
   },
 });
+const nlReady = { checked_in_today: false, today_points: 0, streak: 2 };
+const nlDone = { checked_in_today: true, today_points: 5, streak: 3 };
+const nlReceipt = { day, points: 5, balance: 100 };
+const nlError = (status, code) => Response.json({ error: { code, message: "example" } }, { status });
 
 test("常用站点注册为服务器任务，保存前只校验登录或签到状态", async () => {
   for (const [task, response, endpoint] of [
     [music, { code: 200, account: { id: 23 } }, "/weapi/w/nuser/account/get"],
     [rain, rainState(1), "/user/reward/tasks"],
     [twelveZX, zxState(false), "/api/user/checkin"],
+    [nodeloc, nlReady, "/api/v1/checkin"],
   ]) {
     assert.ok(tasks.includes(task));
     assert.equal(task.timeZone, "Asia/Shanghai");
@@ -97,6 +104,7 @@ test("登录失效时拒绝保存，日志不含凭据", async () => {
     [music, { code: 200, account: null, profile: null }],
     [rain, Response.json({ code: 30002, message: "example" }, { status: 403 })],
     [twelveZX, Response.json({ success: false, message: "example" }, { status: 401 })],
+    [nodeloc, nlError(401, "unauthorized")],
   ]) {
     await assert.rejects(
       setup(task, response).verify(),
@@ -242,6 +250,7 @@ test("领取超时只复查，禁止自动重发签到", async () => {
     [music, musicState(false), musicState(true)],
     [rain, rainState(1), rainState(2)],
     [twelveZX, zxState(false), zxState(true)],
+    [nodeloc, nlReady, nlDone],
   ]) {
     const f = setup(task, before, new Error("example"), after);
     assert.equal((await f.run()).status, "already_done");
@@ -318,4 +327,75 @@ test("12ZX 并发签到、丢失回执都以复查为准，验证或权限不足
     setup(twelveZX, ready, forbidden("权限不足 example")).run(),
     (e) => e.code === "DAILY_FORBIDDEN" && !e.message.includes("example"),
   );
+});
+
+test("NodeLoc 只使用 nl_session，已签到时只读取今日能量和连续天数", async () => {
+  const f = setup(nodeloc, nlDone);
+  f.options.credentials = nodeloc.validateCredentials({
+    nl_session: " nl_session=example== ",
+    origin: "https://example.org",
+    password: "ignored",
+  });
+  assert.deepEqual(f.options.credentials, { nl_session: "example==" });
+  assert.deepEqual(await f.run(), {
+    status: "already_done",
+    summary: "今日已签到，获得 5 能量，连续 3 天",
+  });
+  assert.deepEqual(f.calls.map((c) => c.method), ["GET"]);
+  assert.equal(f.calls[0].headers.Cookie, "nl_session=example==");
+  for (const nl_session of ["nl_session=", "example; other=private", "example\r\nX-Other: text"]) {
+    assert.throws(() => nodeloc.validateCredentials({ nl_session }), {
+      code: "INVALID_DAILY_CREDENTIALS",
+    });
+  }
+});
+
+test("NodeLoc 仅向社区签到接口提交一次，复查后确认入账", async () => {
+  const f = setup(nodeloc, nlReady, nlReceipt, nlDone);
+  assert.deepEqual(await f.run(), {
+    status: "success",
+    summary: "签到成功，获得 5 能量，连续 3 天",
+  });
+  assert.deepEqual(f.calls.map((c) => c.method), ["GET", "POST", "GET"]);
+  for (const c of f.calls) {
+    assert.equal(c.url.href, "https://www.nodeloc.com/api/v1/checkin");
+    assert.equal(c.headers.Cookie, "nl_session=example");
+    assert.equal(c.body, undefined);
+    assert.equal(Boolean(c.headers["Idempotency-Key"]), c.method === "POST");
+  }
+  const partial = setup(nodeloc, nlReady, nlReceipt, { checked_in_today: true });
+  assert.equal((await partial.run()).summary, "签到成功，获得 5 能量");
+});
+
+test("NodeLoc 并发签到和超时只复查，日期或状态异常不报成功", async () => {
+  const duplicate = () => nlError(409, "already_checked_in");
+  assert.equal((await setup(nodeloc, nlReady, duplicate(), nlDone).run()).status, "already_done");
+  for (const reply of [duplicate(), nlReceipt, new Error("timeout")]) {
+    const f = setup(nodeloc, nlReady, reply, nlReady);
+    await assert.rejects(f.run(), { code: "DAILY_UNCONFIRMED" });
+    assert.deepEqual(f.calls.map((c) => c.method), ["GET", "POST", "GET"]);
+  }
+  await assert.rejects(setup(nodeloc, nlReady, { ...nlReceipt, day: "2026-12-26" }).run(), {
+    code: "DAILY_UNCONFIRMED",
+  });
+  const invalid = setup(nodeloc, { checked_in_today: "false" });
+  await assert.rejects(invalid.run(), { code: "DAILY_RESPONSE" });
+  assert.equal(invalid.calls.length, 1);
+});
+
+test("NodeLoc 要求验证时转人工，权限不足和会话失效保留脱敏错误", async () => {
+  for (const reply of [nlError(403, "reauth_required"), nlError(422, "captcha_required")]) {
+    const f = setup(nodeloc, nlReady, reply);
+    assert.equal((await f.run()).status, "manual");
+    assert.equal(f.calls.length, 2);
+  }
+  for (const [reply, code] of [
+    [nlError(403, "forbidden"), "DAILY_FORBIDDEN"],
+    [nlError(401, "unauthorized"), "DAILY_AUTH"],
+    [nlError(409, "other_conflict"), "DAILY_RESPONSE"],
+  ]) {
+    const f = setup(nodeloc, nlReady, reply);
+    await assert.rejects(f.run(), (e) => e.code === code && !e.message.includes("example"));
+    assert.equal(f.calls.length, 2);
+  }
 });

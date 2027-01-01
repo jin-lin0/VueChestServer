@@ -11,6 +11,7 @@ const lobsterai = require("./lobsterai");
 const teleagent = require("./teleagent");
 const neteaseMusic = require("./neteaseMusic");
 const rainyun = require("./rainyun");
+const nodeloc = require("./nodeloc");
 const juejin = require("./juejin");
 const stockDigest = require("./stockDigest");
 
@@ -34,6 +35,7 @@ const tasks = [
   ...newApiTasks,
   neteaseMusic,
   rainyun,
+  nodeloc,
   juejin,
 ];
 const globalTasks = [stockDigest];
